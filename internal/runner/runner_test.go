@@ -963,7 +963,7 @@ func TestRemoveConfiguredAndOrphan(t *testing.T) {
 					host.CacheDir = spec.RunnerDir + "/cache"
 				}
 			}
-			m, fakes, _, _ := fixture(t, []config.HostSpec{host}, map[string]map[string]string{spec.Host: frames})
+			m, fakes, out, stderr := fixture(t, []config.HostSpec{host}, map[string]map[string]string{spec.Host: frames})
 			fake := fakes[spec.Host]
 			m.TokenOptions.Stdin = strings.NewReader("remove-secret\n")
 			var purgeChecks int
@@ -971,10 +971,10 @@ func TestRemoveConfiguredAndOrphan(t *testing.T) {
 			base := fake.ExecFunc
 			fake.ExecFunc = func(ctx context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
 				switch {
-				case strings.Contains(req.Script, `runner_section orphan "$2"`):
+				case req.Script == orphanBatchProbeScript:
 					orphanRead = true
 					return probeReply(req.Args[0], map[string]string{
-						"orphan.state": orphanFrames["i.0.state"], "orphan.runner": orphanFrames["i.0.runner"],
+						"o.0.state": orphanFrames["i.0.state"], "o.0.runner": orphanFrames["i.0.runner"],
 					}), nil
 				case strings.HasPrefix(req.Script, purgeGuard):
 					purgeChecks++
@@ -1004,21 +1004,26 @@ func TestRemoveConfiguredAndOrphan(t *testing.T) {
 				}
 				return base(ctx, req)
 			}
-			err := m.Remove(t.Context(), RemoveOptions{
-				InstanceID: spec.InstanceID, PurgeDir: purge,
+			results, err := m.Remove(t.Context(), RemoveOptions{
+				InstanceIDs: []string{spec.InstanceID}, PurgeDir: purge,
 				LocalOnly: scenario == "local only", TokenStdin: true,
 			})
 			if scenario == "orphan purge with host cache overlap" {
-				if err == nil || !strings.Contains(err.Error(), "overlaps cache_dir") ||
+				if err == nil || len(results) != 1 || results[0].Err == nil || !strings.Contains(results[0].Err.Error(), "overlaps cache_dir") ||
+					!strings.Contains(stderr.String(), "overlaps cache_dir") ||
 					purgeChecks != 0 || unregistered || cleared || restored {
-					t.Fatalf("purge should stop before mutation when the host cache overlaps: %v", err)
+					t.Fatalf("purge should stop before mutation when the host cache overlaps: results=%+v err=%v stderr=%s", results, err, stderr)
 				}
 				return
 			}
 			if (err != nil) != (scenario == "orphan failure") || restored != (scenario == "orphan failure") ||
 				orphanRead == configured || cleared != (scenario == "local only") ||
 				unregistered == cleared || (purgeChecks == 2) != purge {
-				t.Fatalf("removed %s: purge checks=%d, orphan read=%t, unregistered=%t, cleared=%t, error=%v", scenario, purgeChecks, orphanRead, unregistered, cleared, err)
+				t.Fatalf("removed %s: purge checks=%d, orphan read=%t, unregistered=%t, cleared=%t, error=%v, out=%s, stderr=%s",
+					scenario, purgeChecks, orphanRead, unregistered, cleared, err, out, stderr)
+			}
+			if err == nil && !strings.Contains(out.String(), spec.Host+"/"+spec.InstanceID+":") {
+				t.Fatalf("expected summary output on success, got %q", out.String())
 			}
 			trace := execTrace(fake)
 			stop := slices.Index(trace, "stop")
@@ -1059,7 +1064,7 @@ func TestRemovePurgeRefusesUnsafeTargets(t *testing.T) {
 				}
 				return base(ctx, req)
 			}
-			err := m.Remove(t.Context(), RemoveOptions{InstanceID: spec.InstanceID, PurgeDir: true, LocalOnly: true})
+			_, err := m.Remove(t.Context(), RemoveOptions{InstanceIDs: []string{spec.InstanceID}, PurgeDir: true, LocalOnly: true})
 			if err == nil {
 				t.Fatal("unsafe purge accepted")
 			}
@@ -1077,7 +1082,7 @@ func TestServiceAndLogs(t *testing.T) {
 	b.Host = "b"
 	hosts := append(oneHost(a), oneHost(b)...)
 	m, fakes, _, _ := fixture(t, hosts, map[string]map[string]string{"a": configuredFrames(t, a, "busy=yes\n"), "b": configuredFrames(t, b, "")})
-	if err := m.Remove(t.Context(), RemoveOptions{InstanceID: a.InstanceID}); err == nil || !strings.Contains(err.Error(), "hosts a, b") {
+	if _, err := m.Remove(t.Context(), RemoveOptions{InstanceIDs: []string{a.InstanceID}}); err == nil || !strings.Contains(err.Error(), "hosts a, b") {
 		t.Fatalf("remove did not reject ambiguity: %v", err)
 	}
 	if err := m.Logs(t.Context(), LogsOptions{InstanceID: a.InstanceID}); err == nil || !strings.Contains(err.Error(), "hosts a, b") {

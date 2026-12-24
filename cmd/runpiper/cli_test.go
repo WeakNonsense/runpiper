@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -440,7 +441,7 @@ func TestRemove(t *testing.T) {
 	})
 	out, stderr, code = executeManaged(t, filename, fakeManager(alpha), strings.NewReader("cli-test-token\n"),
 		"remove", "single", "--token-stdin", "--force", "--wait-idle", "--wait-timeout=1s")
-	requireCLIResult(t, out, stderr, code, 0)
+	requireCLIResult(t, out, stderr, code, 0, "alpha/single: stop and disable unit", "alpha/single: unregister runner")
 	if !removed || !slices.ContainsFunc(alpha.Calls(), func(call transport.FakeCall) bool {
 		return slices.Equal(call.Request.Command, []string{"systemctl", "stop", "--", "runpiper-single.service"})
 	}) || strings.Contains(out+stderr, "cli-test-token") {
@@ -601,9 +602,14 @@ func TestManagedCommandErrors(t *testing.T) {
 		{[]string{"status", "--only="}, "--only requires an instance or group ID"},
 		{[]string{"apply", "--only", "missing"}, `--only "missing" matches no instance`},
 		{[]string{"apply", "--wait-timeout", "eventually"}, "invalid argument"},
+		{[]string{"apply", "--upgrade", "--reinstall-binary"}, "--upgrade and --reinstall-binary are mutually exclusive"},
 		{[]string{"apply", "--tarball", filepath.Join(t.TempDir(), "absent.tar.gz")}, "absent.tar.gz"},
-		{[]string{"remove"}, "accepts 1 arg(s), received 0"},
-		{[]string{"remove", "single", "worker-01"}, "accepts 1 arg(s), received 2"},
+		{[]string{"remove"}, "specify one or more instance IDs, --only, or --orphans"},
+		{[]string{"remove", "single", "--only", "worker"}, "mutually exclusive"},
+		{[]string{"remove", "single", "--orphans"}, "mutually exclusive"},
+		{[]string{"remove", "--only", "worker", "--orphans"}, "mutually exclusive"},
+		{[]string{"remove", "--only="}, "--only requires an instance or group ID"},
+		{[]string{"remove", "worker-01", "worker-01"}, `duplicate instance ID "worker-01"`},
 		{[]string{"remove", "single"}, `instance "single" matches hosts alpha, another`},
 		{[]string{"remove", "retired"}, "specify one --host to look for its managed unit"},
 		{[]string{"service"}, "accepts 1 arg(s), received 0"},
@@ -656,6 +662,8 @@ func TestApplyOrphanReminders(t *testing.T) {
 			"To remove them, run:",
 			"runpiper -c "+shellArg(filename)+" remove old-01 --host alpha --wait-idle",
 			"runpiper -c "+shellArg(filename)+" remove retired --host empty --wait-idle",
+			"Or remove all removable orphans across these hosts at once:",
+			"runpiper -c "+shellArg(filename)+" remove --orphans --host alpha --host empty --wait-idle",
 			"--purge-dir", "--local-only",
 		)
 		if !strings.HasPrefix(stderr, "\nwarning:") {
@@ -791,4 +799,213 @@ func TestApplyOrphanReminders(t *testing.T) {
 			t.Fatalf("expected command without -c when RUNPIPER_CONFIG is used, got:\n%s", envStderr.String())
 		}
 	})
+
+	t.Run("bulk orphan hint excludes host with only malformed orphan", func(t *testing.T) {
+		alphaFrames := configuredCLIFrames(t, filename, "_work", "active")
+		alphaFrames["u.runpiper-old-01.service.unit"] = "ActiveState=inactive\nUnitFileState=disabled"
+		alphaFrames["u.runpiper-old-01.service.content"] = "# Managed by runpiper\n# instance_id=old-01\n# runner_dir=/srv/actions/old-01\n# user=bot\n[Unit]\n"
+		alphaFrames["u.runpiper-old-02.service.unit"] = "ActiveState=inactive\nUnitFileState=disabled"
+		alphaFrames["u.runpiper-old-02.service.content"] = "# Managed by runpiper\n# instance_id=old-02\n# runner_dir=/srv/actions/old-02\n# user=bot\n[Unit]\n"
+		badEmpty := map[string]string{
+			"u.runpiper-broken.service.unit":    "ActiveState=inactive\nUnitFileState=disabled",
+			"u.runpiper-broken.service.content": "[Unit]\nDescription=manual\n",
+		}
+		alpha := fakeHost("alpha", alphaFrames, resolveBot)
+		empty := fakeHost("empty", badEmpty, nil)
+		_, stderr, code := executeManaged(t, filename, fakeManager(alpha, empty), nil, "apply", "--host", "alpha,empty", "--dry-run")
+		requireCLIResult(t, "", stderr, code, 0,
+			"Or remove all removable orphans on alpha at once:",
+			"runpiper -c "+shellArg(filename)+" remove --orphans --host alpha --wait-idle",
+		)
+		if strings.Contains(stderr, "--orphans --host alpha --host empty") {
+			t.Fatalf("bulk hint should exclude host with only malformed orphan:\n%s", stderr)
+		}
+	})
+}
+
+func TestStatusJSON(t *testing.T) {
+	filename := writeConfig(t, "status-json.yaml", cliFixture)
+	frames := configuredCLIFrames(t, filename, "actual_work", "inactive")
+	frames["i.0.unit"] += "\nSubState=dead\nNeedDaemonReload=yes\npending=yes"
+	alpha := fakeHost("alpha", frames, nil)
+	zeta := fakeHost("zeta", map[string]string{
+		"i.0.state":  "directory=yes\nreadable=yes\n.runner=yes\n.credentials=yes\nbin/Runner.Listener=yes\nversion=2.339.1",
+		"i.0.unit":   "exists=yes\nActiveState=active\nSubState=running\nUnitFileState=enabled\nbusy=yes",
+		"i.0.runner": `{"gitHubUrl":"https://github.com/Zeta","agentName":"other <x&y>"}`,
+		"i.1.state":  "directory=yes\nreadable=yes\n.runner=yes\nversion=2.339.1",
+		"i.1.unit":   "",
+	}, nil)
+	empty := fakeHost("empty", map[string]string{
+		"u.runpiper-retired-01.service.unit":    "ActiveState=inactive\nUnitFileState=disabled",
+		"u.runpiper-retired-01.service.content": "# Managed by runpiper\n# instance_id=retired-01\n# runner_dir=/srv/actions/retired-01\n# user=bot\n[Unit]\n",
+		"u.runpiper-retired-02.service.unit":    "ActiveState=active\nUnitFileState=enabled\nbusy=yes",
+		"u.runpiper-retired-02.service.content": "# Managed by runpiper\n# instance_id=retired-02\n# runner_dir=/srv/actions/retired-02\n# user=bot\n[Unit]\n",
+		"u.runpiper-tampered.service.unit":      "ActiveState=active\nUnitFileState=enabled",
+		"u.runpiper-tampered.service.content":   "# Managed by runpiper\n# instance_id=tampered\n# runner_dir=/srv/actions/tampered\n# user=bot\x1b[31m\n[Unit]\n",
+		"u.actions.runner.legacy.service.unit":  "ActiveState=active\nUnitFileState=enabled",
+	}, nil)
+
+	// Table mode also prints per-host remove-all hint when >=2 removable orphans exist.
+	tableOut, tableErr, tableCode := executeManaged(t, filename, fakeManager(empty), nil, "status", "--host", "empty")
+	requireCLIResult(t, tableOut, tableErr, tableCode, 0,
+		"remove all: runpiper -c "+shellArg(filename)+" remove --orphans --host empty --wait-idle",
+	)
+
+	out, stderr, code := executeManaged(t, filename, fakeManager(alpha, empty, zeta), nil, "status", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("status --json exit=%d stderr=%q\nout:\n%s", code, stderr, out)
+	}
+	if strings.Contains(out, `\u003c`) || strings.Contains(out, `\u0026`) || strings.Contains(out, `\u001b`) || strings.Contains(out, "bot\x1b") {
+		t.Fatalf("unexpected escaping or tampered metadata leak in JSON:\n%s", out)
+	}
+	var parsed statusJSON
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, out)
+	}
+	if len(parsed.Hosts) != 3 {
+		t.Fatalf("expected 3 hosts, got %d", len(parsed.Hosts))
+	}
+	// Verify alpha (drifted, version mismatch, daemon-reload + pending).
+	hAlpha := parsed.Hosts[0]
+	if hAlpha.Host != "alpha" || hAlpha.Arch != "x64" || len(hAlpha.Instances) != 1 {
+		t.Fatalf("unexpected alpha host: %+v", hAlpha)
+	}
+	inst := hAlpha.Instances[0]
+	if inst.ConfigState != "drifted" || !inst.VersionMismatch || inst.InstalledVersion != "2.338.2" ||
+		inst.ConfiguredVersion != "2.339.1" || inst.Arch != "x64" || !inst.Service.NeedDaemonReload || !inst.Service.PendingRestart ||
+		inst.WorkSize != "24M" || len(inst.Diffs) == 0 {
+		t.Fatalf("unexpected alpha instance: %+v", inst)
+	}
+	// Verify empty host has non-null slices and sanitized tampered orphan.
+	hEmpty := parsed.Hosts[1]
+	if hEmpty.Instances == nil || len(hEmpty.Instances) != 0 || len(hEmpty.OrphanUnits) != 3 || len(hEmpty.UnmanagedUnits) != 1 {
+		t.Fatalf("unexpected empty host: %+v", hEmpty)
+	}
+	tampered := hEmpty.OrphanUnits[2]
+	if tampered.Removable || tampered.InstanceID != "" || tampered.User != "" || tampered.RunnerDir != "" || tampered.HeaderError != "invalid ownership metadata" {
+		t.Fatalf("tampered orphan not sanitized: %+v", tampered)
+	}
+	// Verify zeta broken instance includes diffs and empty installed_version when listener absent.
+	hZeta := parsed.Hosts[2]
+	if len(hZeta.Instances) != 2 || hZeta.Instances[1].ConfigState != "broken" || len(hZeta.Instances[1].Diffs) == 0 || hZeta.Instances[1].InstalledVersion != "" {
+		t.Fatalf("unexpected zeta instances: %+v", hZeta.Instances)
+	}
+
+	// Verify --only filtering parity with --json and version: latest => version_mismatch: false.
+	latestCfg := writeConfig(t, "status-latest.yaml", strings.Replace(cliFixture, "version: v2.339.1", "version: latest", 1))
+	zetaWithOrphan := fakeHost("zeta", map[string]string{
+		"i.0.state":                            "directory=yes\nreadable=yes\n.runner=yes\n.credentials=yes\nbin/Runner.Listener=yes\nversion=2.338.2",
+		"i.0.unit":                             "exists=yes\nActiveState=active\nUnitFileState=enabled",
+		"i.0.runner":                           `{"gitHubUrl":"https://github.com/Zeta","agentName":"linux-01","workFolder":"_work"}`,
+		"i.1.state":                            "directory=yes\nreadable=yes\nbin/Runner.Listener=yes\nversion=2.338.2",
+		"i.1.unit":                             "",
+		"u.runpiper-old.service.unit":          "ActiveState=inactive\nUnitFileState=disabled",
+		"u.runpiper-old.service.content":       "# Managed by runpiper\n# instance_id=old\n# runner_dir=/srv/actions/old\n# user=bot\n[Unit]\n",
+		"u.actions.runner.legacy.service.unit": "ActiveState=active\nUnitFileState=enabled",
+	}, nil)
+	out, stderr, code = executeManaged(t, latestCfg, fakeManager(zetaWithOrphan), nil, "status", "--only", "worker-01", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("filtered status --json exit=%d stderr=%q", code, stderr)
+	}
+	var filteredJSON statusJSON
+	if err := json.Unmarshal([]byte(out), &filteredJSON); err != nil {
+		t.Fatalf("filtered JSON invalid: %v\n%s", err, out)
+	}
+	if len(filteredJSON.Hosts) != 1 || filteredJSON.Hosts[0].Host != "zeta" ||
+		len(filteredJSON.Hosts[0].Instances) != 1 || filteredJSON.Hosts[0].Instances[0].InstanceID != "worker-01" ||
+		filteredJSON.Hosts[0].Instances[0].VersionMismatch ||
+		len(filteredJSON.Hosts[0].OrphanUnits) != 1 || len(filteredJSON.Hosts[0].UnmanagedUnits) != 1 {
+		t.Fatalf("unexpected filtered status JSON: %+v", filteredJSON)
+	}
+
+	// Verify partial host failure keeps stdout valid JSON and exits 1.
+	zeta.PreflightFunc = func(context.Context, bool) (transport.HostCapabilities, error) {
+		return transport.HostCapabilities{}, errors.New("host unreachable")
+	}
+	out, stderr, code = executeManaged(t, filename, fakeManager(alpha, zeta), nil, "status", "--host", "alpha,zeta", "--json")
+	if code != 1 || !strings.Contains(stderr, "Error: zeta: host unreachable") {
+		t.Fatalf("partial failure exit=%d stderr=%q", code, stderr)
+	}
+	var partial statusJSON
+	if err := json.Unmarshal([]byte(out), &partial); err != nil {
+		t.Fatalf("partial failure stdout is not valid JSON: %v\n%s", err, out)
+	}
+	if len(partial.Hosts) != 2 || partial.Hosts[1].Host != "zeta" || partial.Hosts[1].Error != "host unreachable" || partial.Hosts[1].Arch != "" ||
+		partial.Hosts[1].Instances == nil || partial.Hosts[1].OrphanUnits == nil || partial.Hosts[1].UnmanagedUnits == nil {
+		t.Fatalf("unexpected partial failure host JSON: %+v", partial.Hosts)
+	}
+}
+
+func TestApplyDiffAndUpgradeCLI(t *testing.T) {
+	filename := writeConfig(t, "apply-diff.yaml", cliFixture)
+	frames := configuredCLIFrames(t, filename, "_work", "active")
+	frames["i.0.dotenv"] = "SUPER_SECRET=123\n"
+	frames["i.0.dotpath"] = "/usr/bin\n"
+	alpha := fakeHost("alpha", frames, func(req transport.ExecRequest) (transport.ExecResult, error) {
+		if strings.Contains(req.Script, "id -gn") {
+			return transport.ExecResult{Stdout: "group=bot\n"}, nil
+		}
+		return transport.ExecResult{}, errors.New("unexpected write in dry-run")
+	})
+	out, stderr, code := executeManaged(t, filename, fakeManager(alpha), nil, "apply", "--host", "alpha", "--upgrade", "--diff", "--dry-run")
+	requireCLIResult(t, out, stderr, code, 0,
+		"alpha/single: upgrade runner release 2.338.2 -> 2.339.1 (x64)",
+		"# /srv/actions/single/.env: clear existing non-empty content (content redacted) -> empty (0644 bot:bot)",
+		"--- a/srv/actions/single/.path",
+		"-/usr/bin",
+		"+/usr/bin:/bin",
+	)
+	if strings.Contains(out+stderr, "SUPER_SECRET") {
+		t.Fatalf("diff leaked .env secret:\n%s\n%s", out, stderr)
+	}
+
+	// Mutual exclusivity fails fast even before loading a missing config file.
+	missingCfg := filepath.Join(t.TempDir(), "missing.yaml")
+	out, stderr, code = executeManaged(t, missingCfg, fakeManager(), nil, "apply", "--upgrade", "--reinstall-binary")
+	requireCLIResult(t, out, stderr, code, 1, "--upgrade and --reinstall-binary are mutually exclusive")
+}
+
+func TestRemoveBatchAndOrphansCLI(t *testing.T) {
+	filename := writeConfig(t, "remove-batch.yaml", cliFixture)
+	zetaFrames := map[string]string{
+		"i.0.state":   "directory=yes\nreadable=yes\n.runner=yes\n.credentials=yes",
+		"i.0.unit":    "exists=yes\nActiveState=inactive\nUnitFileState=disabled",
+		"i.0.runner":  `{"gitHubUrl":"https://github.com/Zeta","agentName":"linux-01","workFolder":"_work"}`,
+		"i.0.content": "# Managed by runpiper\n# instance_id=worker-01\n# runner_dir=/srv/actions/worker-01\n# user=bot\n[Unit]\n",
+		"i.1.state":   "directory=yes\nreadable=yes\n.runner=yes\n.credentials=yes",
+		"i.1.unit":    "exists=yes\nActiveState=inactive\nUnitFileState=disabled",
+		"i.1.runner":  `{"gitHubUrl":"https://github.com/Zeta","agentName":"linux-02","workFolder":"_work"}`,
+		"i.1.content": "# Managed by runpiper\n# instance_id=worker-02\n# runner_dir=/srv/actions/worker-02\n# user=bot\n[Unit]\n",
+	}
+	zeta := fakeHost("zeta", zetaFrames, func(transport.ExecRequest) (transport.ExecResult, error) {
+		return transport.ExecResult{}, nil
+	})
+	out, stderr, code := executeManaged(t, filename, fakeManager(zeta), nil, "remove", "--only", "worker", "--local-only")
+	requireCLIResult(t, out, stderr, code, 0, "zeta/worker-01: clear local registration", "zeta/worker-02: clear local registration")
+
+	// Multi-positional remove across alpha and zeta.
+	alpha := fakeHost("alpha", configuredCLIFrames(t, filename, "_work", "inactive"), func(transport.ExecRequest) (transport.ExecResult, error) {
+		return transport.ExecResult{}, nil
+	})
+	zeta2 := fakeHost("zeta", zetaFrames, func(transport.ExecRequest) (transport.ExecResult, error) {
+		return transport.ExecResult{}, nil
+	})
+	out, stderr, code = executeManaged(t, filename, fakeManager(alpha, zeta2), nil, "remove", "single", "worker-02", "--local-only")
+	requireCLIResult(t, out, stderr, code, 0, "alpha/single: clear local registration", "zeta/worker-02: clear local registration")
+
+	// --orphans end-to-end CLI execution.
+	empty := fakeHost("empty", map[string]string{
+		"u.runpiper-old-01.service.unit":    "ActiveState=inactive\nUnitFileState=disabled",
+		"u.runpiper-old-01.service.content": "# Managed by runpiper\n# instance_id=old-01\n# runner_dir=/srv/actions/old-01\n# user=bot\n[Unit]\n",
+	}, func(req transport.ExecRequest) (transport.ExecResult, error) {
+		if strings.Contains(req.Script, `runner_section "o.$index"`) {
+			return transport.ExecResult{Stdout: fmt.Sprintf(
+				"---RP-%s-BEGIN o.0.state---\ndirectory=yes\nreadable=yes\n---RP-%s-END o.0.state---\n---RP-%s-BEGIN done---\n\n---RP-%s-END done---\n",
+				req.Args[0], req.Args[0], req.Args[0], req.Args[0],
+			)}, nil
+		}
+		return transport.ExecResult{}, nil
+	})
+	out, stderr, code = executeManaged(t, filename, fakeManager(empty), nil, "remove", "--orphans", "--host", "empty", "--local-only")
+	requireCLIResult(t, out, stderr, code, 0, "empty/old-01: clear local registration")
 }

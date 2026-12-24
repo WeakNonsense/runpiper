@@ -30,13 +30,19 @@ type applyPlan struct {
 	group string
 	unit  string
 
+	skip                                                        bool
 	createUser, install, register, unregister, stop, syncRunSvc bool
 	syncDotEnv, syncDotPath                                     bool
+	hasUnitAction                                               bool
+	upgradeFrom, upgradeTo, upgradeWarning                      string
 	removeToken, registerToken                                  tokenRequest
 	summary                                                     RunnerSummary
 }
 
 func (m *Manager) Apply(ctx context.Context, options ApplyOptions) (ApplyReport, error) {
+	if options.Upgrade && options.ReinstallBinary {
+		return ApplyReport{}, fmt.Errorf("--upgrade and --reinstall-binary are mutually exclusive")
+	}
 	hosts, selected, err := m.selectTargets(options.Hosts, options.Only)
 	if err != nil {
 		return ApplyReport{}, err
@@ -47,15 +53,19 @@ func (m *Manager) Apply(ctx context.Context, options ApplyOptions) (ApplyReport,
 		if err != nil {
 			return ApplyReport{}, err
 		}
+		if options.Upgrade && local.version == "" {
+			return ApplyReport{}, fmt.Errorf("--upgrade with --tarball requires filename matching actions-runner-linux-<arch>-<version>.tar.gz")
+		}
 	}
 	inspected := m.inspectHosts(ctx, hosts, ProbeOptions{RequirePrivilege: true})
 	defer closeHosts(inspected)
 	if local.path != "" {
-		if err := validateTarballTargets(inspected, selected, local); err != nil {
+		if err := validateTarballTargets(inspected, selected, local, options.Upgrade); err != nil {
 			return ApplyReport{}, err
 		}
 	}
 
+	releaseCache := make(map[releaseCacheKey]cachedRelease)
 	plans := make([][]applyPlan, len(inspected))
 	distinct := make(map[[2]string]bool)
 	for i, host := range inspected {
@@ -66,7 +76,7 @@ func (m *Manager) Apply(ctx context.Context, options ApplyOptions) (ApplyReport,
 			if !selected[p.Spec.Host][p.Spec.InstanceID] {
 				continue
 			}
-			plan := m.planApply(ctx, host, p, options)
+			plan := m.planApply(ctx, host, p, options, local, releaseCache)
 			plans[i] = append(plans[i], plan)
 			if plan.summary.Err != nil {
 				continue
@@ -94,7 +104,7 @@ func (m *Manager) Apply(ctx context.Context, options ApplyOptions) (ApplyReport,
 				if err := ctx.Err(); err != nil {
 					plan.summary.Err = err
 				} else {
-					plan.summary.Err = m.executeApply(ctx, host.transport, &plan, local, provider, len(distinct), options)
+					plan.summary.Err = m.executeApply(ctx, host.transport, &plan, local, releaseCache, provider, len(distinct), options)
 				}
 			}
 			report.Summaries = append(report.Summaries, plan.summary)
@@ -120,7 +130,7 @@ func resolvedSpec(spec config.RunnerSpec, caps transport.HostCapabilities) confi
 	return spec
 }
 
-func validateTarballTargets(hosts []inspectedHost, selected map[string]map[string]bool, local localTarball) error {
+func validateTarballTargets(hosts []inspectedHost, selected map[string]map[string]bool, local localTarball, upgrade bool) error {
 	arch := ""
 	for _, host := range hosts {
 		for _, p := range host.Instances {
@@ -135,12 +145,15 @@ func validateTarballTargets(hosts []inspectedHost, selected map[string]map[strin
 			if err := local.validate(spec); err != nil {
 				return fmt.Errorf("%s/%s: %w", spec.Host, spec.InstanceID, err)
 			}
+			if upgrade && spec.Version != "latest" && local.version != spec.Version {
+				return fmt.Errorf("%s/%s: tarball version %s differs from configured version %s", spec.Host, spec.InstanceID, local.version, spec.Version)
+			}
 		}
 	}
 	return nil
 }
 
-func (m *Manager) planApply(ctx context.Context, host inspectedHost, p InstanceProbe, options ApplyOptions) (plan applyPlan) {
+func (m *Manager) planApply(ctx context.Context, host inspectedHost, p InstanceProbe, options ApplyOptions, local localTarball, releaseCache map[releaseCacheKey]cachedRelease) (plan applyPlan) {
 	spec := resolvedSpec(p.Spec, host.Capabilities)
 	plan.spec, plan.probe = spec, p
 	plan.summary = RunnerSummary{Host: host.Host.Name, InstanceID: spec.InstanceID}
@@ -151,6 +164,7 @@ func (m *Manager) planApply(ctx context.Context, host inspectedHost, p InstanceP
 	case StateConflict, StateBroken, StateDrifted:
 		if !options.Reconfigure {
 			if p.State == StateDrifted {
+				plan.skip = true
 				plan.summary.Actions = []string{"warning: configuration drift: " + strings.Join(p.Diffs, "; ")}
 			} else {
 				plan.summary.Err = fmt.Errorf("configuration is %s: %s; use --reconfigure", p.State, strings.Join(p.Diffs, "; "))
@@ -180,7 +194,51 @@ func (m *Manager) planApply(ctx context.Context, host inspectedHost, p InstanceP
 	if plan.register {
 		plan.registerToken = tokenRequest{registration, spec.TargetURL(), spec.NewRunnerUIURL()}
 	}
-	plan.install = !p.ListenerExists || options.ReinstallBinary || options.Tarball != ""
+	switch {
+	case !p.ListenerExists:
+		plan.install = true
+	case options.ReinstallBinary || (options.Tarball != "" && !options.Upgrade):
+		plan.install = true
+	case options.Upgrade:
+		if p.InstalledVersion == "" {
+			plan.summary.Err = fmt.Errorf("cannot determine installed runner version for --upgrade; use --reinstall-binary")
+			return plan
+		}
+		targetVersion := spec.Version
+		var upstream upstreamRelease
+		hasUpstream := false
+		if local.path != "" {
+			targetVersion = local.version
+		} else if spec.Version == "latest" {
+			var err error
+			upstream, err = m.resolveReleaseCached(ctx, releaseCache, "latest", spec.Arch)
+			if err != nil {
+				plan.summary.Err = err
+				return plan
+			}
+			targetVersion = upstream.Version
+			hasUpstream = true
+		}
+		order, err := compareSemver(p.InstalledVersion, targetVersion)
+		if err != nil {
+			plan.summary.Err = err
+			return plan
+		}
+		switch {
+		case order < 0:
+			if hasUpstream {
+				if _, err := validateUpstreamRelease(upstream, spec.Arch, strings.ToLower(spec.SHA256)); err != nil {
+					plan.summary.Err = err
+					return plan
+				}
+			}
+			plan.install = true
+			plan.upgradeFrom = p.InstalledVersion
+			plan.upgradeTo = targetVersion
+		case order > 0:
+			plan.upgradeWarning = fmt.Sprintf("warning: installed version %s is newer than target %s; skipping upgrade (use --reinstall-binary to downgrade)", p.InstalledVersion, targetVersion)
+		}
+	}
 	plan.stop = p.Unit.Exists && (plan.register || plan.install)
 
 	plan.group, plan.createUser, plan.summary.Err = resolveUser(ctx, host.transport, spec, options.CreateUsers)
@@ -193,10 +251,18 @@ func (m *Manager) planApply(ctx context.Context, host inspectedHost, p InstanceP
 		return plan
 	}
 	if p.Unit.Exists && p.Busy && !plan.stop && !options.WaitIdle && !options.Force && plan.needsRuntimeRestart() {
-		plan.summary.Actions = []string{"warning: runner is busy; skipping unit update"}
+		plan.skip = true
+		if plan.upgradeWarning != "" {
+			plan.summary.Actions = []string{plan.upgradeWarning, "warning: runner is busy; skipping unit update"}
+		} else {
+			plan.summary.Actions = []string{"warning: runner is busy; skipping unit update"}
+		}
 		return plan
 	}
 	plan.summary.Actions = plan.actions(options)
+	if options.Diff {
+		plan.summary.Diff = buildPlanDiff(plan)
+	}
 	return plan
 }
 
@@ -213,8 +279,17 @@ func (p applyPlan) needsRuntimeRestart() bool {
 	return needsUnitRestart(p.probe.Unit, p.unit) || p.syncDotEnv || p.syncDotPath
 }
 
-func (p applyPlan) actions(options ApplyOptions) []string {
+func (p applyPlan) hasMutations() bool {
+	return p.createUser || p.stop || p.unregister || p.probe.State == StateBroken ||
+		p.install || p.register || p.syncRunSvc || p.hasUnitAction
+}
+
+func (p *applyPlan) actions(options ApplyOptions) []string {
 	var actions []string
+	p.hasUnitAction = false
+	if p.upgradeWarning != "" {
+		actions = append(actions, p.upgradeWarning)
+	}
 	if p.createUser {
 		actions = append(actions, fmt.Sprintf("create user %s", p.spec.User))
 	}
@@ -232,14 +307,26 @@ func (p applyPlan) actions(options ApplyOptions) []string {
 		actions = append(actions, "clear leftover local registration")
 	}
 	if p.install {
-		source := options.Tarball
-		if source == "" {
-			source = "runner release " + p.spec.Version + " (" + p.spec.Arch + ")"
-			if p.spec.DownloadURL != "" {
-				source = "custom runner release " + p.spec.Version + " (" + p.spec.Arch + ")"
+		if p.upgradeFrom != "" {
+			switch {
+			case options.Tarball != "":
+				actions = append(actions, fmt.Sprintf("upgrade from %s (%s -> %s)", options.Tarball, p.upgradeFrom, p.upgradeTo))
+			case p.spec.DownloadURL != "":
+				actions = append(actions, fmt.Sprintf("upgrade custom runner release %s -> %s (%s)", p.upgradeFrom, p.upgradeTo, p.spec.Arch))
+			default:
+				actions = append(actions, fmt.Sprintf("upgrade runner release %s -> %s (%s)", p.upgradeFrom, p.upgradeTo, p.spec.Arch))
 			}
+			actions = append(actions, "extract runner binaries")
+		} else {
+			source := options.Tarball
+			if source == "" {
+				source = "runner release " + p.spec.Version + " (" + p.spec.Arch + ")"
+				if p.spec.DownloadURL != "" {
+					source = "custom runner release " + p.spec.Version + " (" + p.spec.Arch + ")"
+				}
+			}
+			actions = append(actions, "verify cache or acquire "+source, "extract runner binaries")
 		}
-		actions = append(actions, "verify cache or acquire "+source, "extract runner binaries")
 	}
 	if p.register {
 		actions = append(actions, "request registration token at "+p.registerToken.uiURL, "register runner", "write "+MetaFilename)
@@ -249,6 +336,7 @@ func (p applyPlan) actions(options ApplyOptions) []string {
 	}
 	switch {
 	case !p.probe.Unit.Exists || p.needsRuntimeRestart():
+		p.hasUnitAction = true
 		var steps []string
 		if p.probe.Unit.Exists && !options.Force {
 			steps = append(steps, "check idle")
@@ -272,9 +360,11 @@ func (p applyPlan) actions(options ApplyOptions) []string {
 		actions = append(actions, strings.Join(append(steps, "clear pending"), ", "))
 	default:
 		if p.probe.Unit.UnitFileState != "enabled" {
+			p.hasUnitAction = true
 			actions = append(actions, "enable unit")
 		}
 		if p.stop || p.probe.Unit.ActiveState != "active" {
+			p.hasUnitAction = true
 			actions = append(actions, "start unit")
 		}
 	}
@@ -318,8 +408,8 @@ if ! id -u -- "$1" >/dev/null 2>&1; then
 fi
 `
 
-func (m *Manager) executeApply(ctx context.Context, t transport.Transport, plan *applyPlan, local localTarball, provider *token.Provider, distinct int, options ApplyOptions) error {
-	if len(plan.summary.Actions) == 0 || strings.HasPrefix(plan.summary.Actions[0], "warning:") {
+func (m *Manager) executeApply(ctx context.Context, t transport.Transport, plan *applyPlan, local localTarball, releaseCache map[releaseCacheKey]cachedRelease, provider *token.Provider, distinct int, options ApplyOptions) error {
+	if plan.skip || !plan.hasMutations() {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -360,6 +450,9 @@ func (m *Manager) executeApply(ctx context.Context, t transport.Transport, plan 
 			return err
 		}
 		plan.summary.Actions = plan.actions(options)
+		if options.Diff {
+			plan.summary.Diff = buildPlanDiff(*plan)
+		}
 	}
 	if plan.stop {
 		if err := changeService(ctx, t, spec.UnitName(), ServiceStop, options.Force); err != nil {
@@ -390,7 +483,7 @@ func (m *Manager) executeApply(ctx context.Context, t transport.Transport, plan 
 		}
 	}
 	if plan.install {
-		tarball, err := m.ensureTarball(ctx, t, spec, local)
+		tarball, err := m.ensureTarball(ctx, t, spec, local, releaseCache)
 		if err != nil {
 			return err
 		}
@@ -575,7 +668,12 @@ func (m *Manager) convergeUnit(ctx context.Context, t transport.Transport, plan 
 			}
 		}
 		if busy && !plan.stop && !options.WaitIdle && !options.Force {
-			plan.summary.Actions[len(plan.summary.Actions)-1] = "warning: runner is busy; skipping unit update"
+			if plan.hasUnitAction && len(plan.summary.Actions) > 0 {
+				plan.summary.Actions[len(plan.summary.Actions)-1] = "warning: runner is busy; skipping unit update"
+			} else {
+				plan.summary.Actions = append(plan.summary.Actions, "warning: runner is busy; skipping unit update")
+			}
+			plan.summary.Diff = ""
 			return nil
 		}
 		if err := m.ensureIdle(ctx, t, name, busy, options); err != nil {
@@ -674,6 +772,10 @@ func (m *Manager) report(results []RunnerSummary) error {
 				writer = m.stderr()
 			}
 			_, err := fmt.Fprintf(writer, "%s: %s\n", target, action)
+			errs = append(errs, err)
+		}
+		if result.Diff != "" {
+			_, err := fmt.Fprint(m.stdout(), result.Diff)
 			errs = append(errs, err)
 		}
 	}

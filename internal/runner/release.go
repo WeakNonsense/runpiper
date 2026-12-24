@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,18 +39,82 @@ type ReleaseAsset struct {
 	SHA256      string
 }
 
+type upstreamRelease struct {
+	Version     string
+	DownloadURL string
+	SHA256      string
+	Fallback    bool
+}
+
+type releaseCacheKey struct {
+	version string
+	arch    string
+}
+
+type cachedRelease struct {
+	asset upstreamRelease
+	err   error
+}
+
+func compareSemver(a, b string) (int, error) {
+	pa, err := parseSemverParts(a)
+	if err != nil {
+		return 0, fmt.Errorf("invalid version %q: %w", a, err)
+	}
+	pb, err := parseSemverParts(b)
+	if err != nil {
+		return 0, fmt.Errorf("invalid version %q: %w", b, err)
+	}
+	for i := range 3 {
+		if c := cmp.Compare(pa[i], pb[i]); c != 0 {
+			return c, nil
+		}
+	}
+	return 0, nil
+}
+
+func parseSemverParts(v string) ([3]int, error) {
+	if !versionPattern.MatchString(v) {
+		return [3]int{}, fmt.Errorf("expected major.minor.patch")
+	}
+	parts := strings.Split(v, ".")
+	var out [3]int
+	for i, part := range parts {
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			return [3]int{}, err
+		}
+		out[i] = n
+	}
+	return out, nil
+}
+
 func tarballName(arch, version string) string {
 	return "actions-runner-linux-" + arch + "-" + version + ".tar.gz"
 }
 
-func (m *Manager) resolveRelease(ctx context.Context, spec config.RunnerSpec) (ReleaseAsset, error) {
+func (m *Manager) resolveReleaseCached(ctx context.Context, cache map[releaseCacheKey]cachedRelease, version, arch string) (upstreamRelease, error) {
+	key := releaseCacheKey{version: version, arch: arch}
+	if cache != nil {
+		if entry, ok := cache[key]; ok {
+			return entry.asset, entry.err
+		}
+	}
+	asset, err := m.resolveReleaseMetadata(ctx, version, arch)
+	if cache != nil {
+		cache[key] = cachedRelease{asset: asset, err: err}
+	}
+	return asset, err
+}
+
+func (m *Manager) resolveReleaseMetadata(ctx context.Context, requestedVersion, arch string) (upstreamRelease, error) {
 	endpoint := "latest"
-	if spec.Version != "latest" {
-		endpoint = "tags/v" + spec.Version
+	if requestedVersion != "latest" {
+		endpoint = "tags/v" + requestedVersion
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, releasesAPI+endpoint, nil)
 	if err != nil {
-		return ReleaseAsset{}, err
+		return upstreamRelease{}, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "runpiper")
@@ -59,16 +125,16 @@ func (m *Manager) resolveRelease(ctx context.Context, spec config.RunnerSpec) (R
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return ReleaseAsset{}, ctx.Err()
+			return upstreamRelease{}, ctx.Err()
 		}
-		return m.fallbackRelease(ctx, client, spec, err)
+		return fallbackReleaseMetadata(ctx, client, requestedVersion, arch, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
-		return m.fallbackRelease(ctx, client, spec, fmt.Errorf("GitHub Releases API: %s", resp.Status))
+		return fallbackReleaseMetadata(ctx, client, requestedVersion, arch, fmt.Errorf("GitHub Releases API: %s", resp.Status))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return ReleaseAsset{}, fmt.Errorf("GitHub Releases API: %s", resp.Status)
+		return upstreamRelease{}, fmt.Errorf("GitHub Releases API: %s", resp.Status)
 	}
 
 	var release struct {
@@ -81,27 +147,72 @@ func (m *Manager) resolveRelease(ctx context.Context, spec config.RunnerSpec) (R
 		} `json:"assets"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&release); err != nil {
-		return ReleaseAsset{}, fmt.Errorf("decode GitHub release: %w", err)
+		return upstreamRelease{}, fmt.Errorf("decode GitHub release: %w", err)
 	}
 	version := strings.TrimPrefix(release.Tag, "v")
-	if !versionPattern.MatchString(version) || (spec.Version != "latest" && version != spec.Version) {
-		return ReleaseAsset{}, fmt.Errorf("unexpected GitHub release tag %q", release.Tag)
+	if !versionPattern.MatchString(version) || (requestedVersion != "latest" && version != requestedVersion) {
+		return upstreamRelease{}, fmt.Errorf("unexpected GitHub release tag %q", release.Tag)
 	}
-	base := tarballName(spec.Arch, version)
+	base := tarballName(arch, version)
 	for _, asset := range release.Assets {
 		if asset.Name != base || asset.URL == "" {
 			continue
 		}
 		digest, ok := strings.CutPrefix(asset.Digest, "sha256:")
 		if !ok || !digestPattern.MatchString(digest) {
-			digest = releaseBodyDigest(release.Body, spec.Arch)
+			digest = releaseBodyDigest(release.Body, arch)
 		}
-		if digest == "" && spec.SHA256 == "" {
-			return ReleaseAsset{}, fmt.Errorf("GitHub release %s has no SHA256 for %s", release.Tag, base)
-		}
-		return ReleaseAsset{Version: version, DownloadURL: asset.URL, SHA256: strings.ToLower(digest)}, nil
+		return upstreamRelease{Version: version, DownloadURL: asset.URL, SHA256: strings.ToLower(digest)}, nil
 	}
-	return ReleaseAsset{}, fmt.Errorf("GitHub release %s has no %s asset", release.Tag, base)
+	return upstreamRelease{}, fmt.Errorf("GitHub release %s has no %s asset", release.Tag, base)
+}
+
+func fallbackReleaseMetadata(ctx context.Context, client *http.Client, requestedVersion, arch string, cause error) (upstreamRelease, error) {
+	version := requestedVersion
+	if version == "latest" {
+		resolved, err := resolveLatestViaRedirect(ctx, client)
+		if err != nil {
+			return upstreamRelease{}, fmt.Errorf("resolve latest runner version: %w (redirect fallback: %v)", cause, err)
+		}
+		version = resolved
+	}
+	return upstreamRelease{
+		Version:     version,
+		DownloadURL: releasesWebBase + "download/v" + version + "/" + tarballName(arch, version),
+		Fallback:    true,
+	}, nil
+}
+
+func (m *Manager) resolveRelease(ctx context.Context, spec config.RunnerSpec) (ReleaseAsset, error) {
+	upstream, err := m.resolveReleaseMetadata(ctx, spec.Version, spec.Arch)
+	if err != nil {
+		return ReleaseAsset{}, err
+	}
+	expected := strings.ToLower(spec.SHA256)
+	asset, err := validateUpstreamRelease(upstream, spec.Arch, expected)
+	if err != nil {
+		return ReleaseAsset{}, err
+	}
+	if upstream.Fallback && asset.SHA256 == "" {
+		_, _ = fmt.Fprintf(m.stderr(), "warning: GitHub Releases API unavailable for v%s; downloading without an upstream SHA256\n", asset.Version)
+	}
+	return asset, nil
+}
+
+func validateUpstreamRelease(upstream upstreamRelease, arch, expected string) (ReleaseAsset, error) {
+	if !upstream.Fallback {
+		if upstream.SHA256 == "" && expected == "" {
+			return ReleaseAsset{}, fmt.Errorf("GitHub release v%s has no SHA256 for %s", upstream.Version, tarballName(arch, upstream.Version))
+		}
+		if upstream.SHA256 != "" && expected != "" && upstream.SHA256 != expected {
+			return ReleaseAsset{}, fmt.Errorf("configured SHA256 differs from GitHub release SHA256")
+		}
+	}
+	return ReleaseAsset{
+		Version:     upstream.Version,
+		DownloadURL: upstream.DownloadURL,
+		SHA256:      cmp.Or(expected, upstream.SHA256),
+	}, nil
 }
 
 func releaseBodyDigest(body, arch string) string {
@@ -121,24 +232,6 @@ func releaseBodyDigest(body, arch string) string {
 		}
 	}
 	return ""
-}
-
-func (m *Manager) fallbackRelease(ctx context.Context, client *http.Client, spec config.RunnerSpec, cause error) (ReleaseAsset, error) {
-	version := spec.Version
-	if version == "latest" {
-		resolved, err := resolveLatestViaRedirect(ctx, client)
-		if err != nil {
-			return ReleaseAsset{}, fmt.Errorf("resolve latest runner version: %w (redirect fallback: %v)", cause, err)
-		}
-		version = resolved
-	}
-	if spec.SHA256 == "" {
-		_, _ = fmt.Fprintf(m.stderr(), "warning: GitHub Releases API unavailable for v%s; downloading without an upstream SHA256\n", version)
-	}
-	return ReleaseAsset{
-		Version: version, SHA256: strings.ToLower(spec.SHA256),
-		DownloadURL: releasesWebBase + "download/v" + version + "/" + tarballName(spec.Arch, version),
-	}, nil
 }
 
 func resolveLatestViaRedirect(ctx context.Context, base *http.Client) (string, error) {
@@ -172,7 +265,7 @@ func resolveLatestViaRedirect(ctx context.Context, base *http.Client) (string, e
 }
 
 type localTarball struct {
-	path, base, digest string
+	path, base, digest, version string
 }
 
 func readLocalTarball(filename string) (localTarball, error) {
@@ -192,7 +285,12 @@ func readLocalTarball(filename string) (localTarball, error) {
 	if _, err := io.Copy(hash, file); err != nil {
 		return localTarball{}, err
 	}
-	return localTarball{path: filename, base: filepath.Base(filename), digest: hex.EncodeToString(hash.Sum(nil))}, nil
+	base := filepath.Base(filename)
+	version := ""
+	if match := tarballPattern.FindStringSubmatch(base); match != nil {
+		version = match[2]
+	}
+	return localTarball{path: filename, base: base, digest: hex.EncodeToString(hash.Sum(nil)), version: version}, nil
 }
 
 func (local localTarball) validate(spec config.RunnerSpec) error {
@@ -216,10 +314,10 @@ func (m *Manager) EnsureTarball(ctx context.Context, t transport.Transport, spec
 			return "", err
 		}
 	}
-	return m.ensureTarball(ctx, t, spec, local)
+	return m.ensureTarball(ctx, t, spec, local, nil)
 }
 
-func (m *Manager) ensureTarball(ctx context.Context, t transport.Transport, spec config.RunnerSpec, local localTarball) (string, error) {
+func (m *Manager) ensureTarball(ctx context.Context, t transport.Transport, spec config.RunnerSpec, local localTarball, cache map[releaseCacheKey]cachedRelease) (string, error) {
 	if spec.Arch != "x64" && spec.Arch != "arm64" && spec.Arch != "arm" {
 		return "", fmt.Errorf("unsupported runner architecture %q", spec.Arch)
 	}
@@ -253,29 +351,31 @@ func (m *Manager) ensureTarball(ctx context.Context, t transport.Transport, spec
 	}
 
 	asset := ReleaseAsset{Version: spec.Version, SHA256: expected}
+	var fallback bool
 	if spec.DownloadURL != "" {
 		asset.DownloadURL = strings.NewReplacer("{arch}", spec.Arch, "{version}", spec.Version).Replace(spec.DownloadURL)
 		if expected == "" {
 			_, _ = fmt.Fprintln(m.stderr(), "warning: custom runner download has no configured SHA256; recording the downloaded checksum")
 		}
 	} else {
-		var err error
-		asset, err = m.resolveRelease(ctx, spec)
+		upstream, err := m.resolveReleaseCached(ctx, cache, spec.Version, spec.Arch)
 		if err != nil {
 			return "", err
 		}
-		if expected != "" {
-			if asset.SHA256 != "" && asset.SHA256 != expected {
-				return "", fmt.Errorf("configured SHA256 differs from GitHub release SHA256")
-			}
-			asset.SHA256 = expected
+		asset, err = validateUpstreamRelease(upstream, spec.Arch, expected)
+		if err != nil {
+			return "", err
 		}
+		fallback = upstream.Fallback
 	}
 	dest := path.Join(spec.CacheDir, tarballName(spec.Arch, asset.Version))
 	if spec.Version == "latest" || (asset.SHA256 != "" && asset.SHA256 != expected) {
 		if hit, err := checkCached(ctx, t, dest, asset.SHA256); err != nil || hit {
 			return dest, err
 		}
+	}
+	if fallback && asset.SHA256 == "" {
+		_, _ = fmt.Fprintf(m.stderr(), "warning: GitHub Releases API unavailable for v%s; downloading without an upstream SHA256\n", asset.Version)
 	}
 	req := transport.ExecRequest{
 		Script: checksumScript + downloadScript, AsRoot: true,

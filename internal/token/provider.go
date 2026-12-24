@@ -61,6 +61,28 @@ func New(options Options) *Provider {
 	return &Provider{options: options, envToken: envToken, hasEnv: hasEnv, tokens: make(map[cacheKey]string)}
 }
 
+// Validate checks before mutating any target that the configured token source
+// can supply distinctNeeded distinct tokens.
+func (p *Provider) Validate(distinctNeeded int) error {
+	if distinctNeeded <= 0 {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	nonInteractive := p.options.TokenStdin || p.hasEnv
+	if nonInteractive {
+		if distinctNeeded > 1 {
+			return singleTokenError()
+		}
+		return nil
+	}
+	if !p.options.IsTerminal() {
+		return errors.New("a terminal is required; supply --token-stdin or RUNNER_TOKEN for a single token")
+	}
+	return nil
+}
+
 // Get returns the token for one purpose and target URL. distinctNeeded is the
 // total number of distinct purpose/URL pairs in the planned operation.
 func (p *Provider) Get(purpose, targetURL, uiURL string, distinctNeeded int) (string, error) {

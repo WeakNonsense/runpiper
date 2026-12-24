@@ -184,13 +184,13 @@ hosts:
 	base := fake.ExecFunc
 	var unregistered bool
 	fake.ExecFunc = func(ctx context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
-		switch {
-		case strings.Contains(req.Script, `runner_section orphan "$2"`):
+		switch req.Script {
+		case orphanBatchProbeScript:
 			return probeReply(req.Args[0], map[string]string{
-				"orphan.state":  "directory=yes\nreadable=yes\n.runner=yes\n.credentials=yes",
-				"orphan.runner": `{"gitHubUrl":"https://GITHUB.example/org","agentName":"alpha"}`,
+				"o.0.state":  "directory=yes\nreadable=yes\n.runner=yes\n.credentials=yes",
+				"o.0.runner": `{"gitHubUrl":"https://GITHUB.example/org","agentName":"alpha"}`,
 			}), nil
-		case req.Script == runnerConfigScript:
+		case runnerConfigScript:
 			unregistered = true
 			checkSecret(t, req, "remove-secret")
 			want := map[string]string{"HTTPS_PROXY": "http://host-override.example:3128", "TLS": "local"}
@@ -201,7 +201,7 @@ hosts:
 		}
 		return base(ctx, req)
 	}
-	err = m.Remove(t.Context(), RemoveOptions{InstanceID: spec.InstanceID, TokenStdin: true})
+	_, err = m.Remove(t.Context(), RemoveOptions{InstanceIDs: []string{spec.InstanceID}, TokenStdin: true})
 	if err != nil || !unregistered {
 		t.Fatalf("unregistered=%t, err=%v", unregistered, err)
 	}

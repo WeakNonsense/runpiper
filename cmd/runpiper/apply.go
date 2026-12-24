@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/spf13/cobra"
 
@@ -15,6 +16,9 @@ func newApplyCommand(opts *rootOptions) *cobra.Command {
 		Short: "Converge runner installations and services",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if options.Upgrade && options.ReinstallBinary {
+				return fmt.Errorf("--upgrade and --reinstall-binary are mutually exclusive")
+			}
 			m, err := opts.manager(cmd, options.Only)
 			if err != nil {
 				return err
@@ -32,6 +36,8 @@ func newApplyCommand(opts *rootOptions) *cobra.Command {
 	addIdleFlags(cmd, &options.IdleOptions)
 	flags := cmd.Flags()
 	flags.BoolVar(&options.DryRun, "dry-run", false, "Print planned actions without making changes")
+	flags.BoolVar(&options.Diff, "diff", false, "Print unified diffs for planned unit, .path, and .env changes")
+	flags.BoolVar(&options.Upgrade, "upgrade", false, "Upgrade runner binaries when installed version is older than target")
 	flags.BoolVar(&options.Reconfigure, "reconfigure", false, "Register the runner again with the configured settings")
 	flags.BoolVar(&options.ReinstallBinary, "reinstall-binary", false, "Reinstall the runner package")
 	flags.BoolVar(&options.Replace, "replace", false, "Replace an existing GitHub runner with the same name during registration")

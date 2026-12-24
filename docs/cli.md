@@ -21,15 +21,16 @@ runpiper validate [--only <id|group>]...
 
 ### `runpiper status`
 
-Concurrently probes all selected hosts (read-only) and prints `HOST`, `INSTANCE`, `CONFIG`, `VER`, `BUSY`, `SERVICE`, and `_WORK`.
+Concurrently probes all selected hosts (read-only) and prints `HOST`, `INSTANCE`, `CONFIG`, `VER`, `BUSY`, `SERVICE`, and `_WORK`, or structured JSON with `--json`.
 
 ```bash
-runpiper status [--only <id|group>]...
+runpiper status [--only <id|group>]... [--json]
 ```
 
 - `CONFIG` states: `matched`, `drifted`, `conflict`, `unconfigured`, `broken`, `unreadable`.
 - `VER` shows `<installed>` or `<installed> (cfg <pinned>)` when an auto-updated runner differs from the pinned config version.
-- Also reports undeclared `runpiper-*.service` units (**Orphan runpiper units**, including busy status and copy-pasteable `remove:` commands) and non-runpiper units (`actions.runner.*.service`, `gh-runner-*.service`) as **Unmanaged runner services**.
+- Also reports undeclared `runpiper-*.service` units (**Orphan runpiper units**, including busy status, per-unit `remove:` commands, and a per-host `remove all:` command when 2+ removable orphans exist) and non-runpiper units (`actions.runner.*.service`, `gh-runner-*.service`) as **Unmanaged runner services**.
+- `--json` outputs a machine-readable JSON document containing `hosts`, `instances`, `orphan_units`, and `unmanaged_units` (empty slices serialize as `[]`). On partial host probe failures, `stdout` still contains valid JSON with per-host `error` entries while `stderr` prints the error summary and the command exits nonzero.
 - Exits `0` when all host probes succeed (even if runners are stopped or drifted); exits nonzero on probe/transport errors.
 
 ### `runpiper apply`
@@ -44,6 +45,8 @@ runpiper apply [flags]
 | --- | --- |
 | `--only <id\|group>` | Select specific instance or group IDs (repeatable) |
 | `--dry-run` | Print planned actions (including token URLs) without prompting or mutating |
+| `--diff` | Print unified diffs for planned systemd unit and `.path` changes, plus redacted `.env` change summaries |
+| `--upgrade` | Upgrade runner binaries only when installed version is older than target (never downgrades; mutually exclusive with `--reinstall-binary`) |
 | `--reconfigure` | Unregister and re-register already-configured runners (prompts for removal + registration tokens) |
 | `--reinstall-binary` | Re-extract the runner package even if `bin/Runner.Listener` exists |
 | `--replace` | Pass `--replace` to `config.sh` during registration |
@@ -58,20 +61,25 @@ For non-interactive `apply` / `remove`, you can also pass a single token via the
 
 Environment and path changes converge on normal `apply` without registration tokens. The first apply after upgrading may restart existing services once to empty `.env` or to set `.path` when `path` is configured. Busy runners skip these changes by default. Use `--wait-idle` to apply them after jobs finish or `--force` to proceed immediately. See [runner environment configuration](configuration.md#runner-environment-proxy--path).
 
-`apply` (including `--dry-run`) never deletes runners removed from configuration. When run without `--only`, it warns on `stderr` about orphaned `runpiper-*.service` units discovered on inspected hosts and prints copy-pasteable `runpiper remove` commands at the end without changing the exit code. Passing `--only` suppresses these host-wide orphan notices.
+`apply` (including `--dry-run`) never deletes runners removed from configuration. When run without `--only`, it warns on `stderr` about orphaned `runpiper-*.service` units discovered on inspected hosts and prints copy-pasteable `runpiper remove` commands (plus a bulk `runpiper remove --orphans` command when 2+ removable orphans exist) without changing the exit code. Passing `--only` suppresses these host-wide orphan notices.
 
-### `runpiper remove <instance_id>`
+### `runpiper remove`
 
-Stops and deletes the managed systemd unit, unregisters the runner, and optionally deletes its directory.
+Stops and deletes managed systemd units, unregisters runners, and optionally deletes runner directories. Supports removing one or more explicit instance IDs, a configured `--only` selection, or all discovered `--orphans` in a single invocation (reusing one-time removal tokens per normalized GitHub URL).
 
 ```bash
-runpiper remove <instance_id> [--wait-idle] [--wait-timeout 30m] [--force] [--local-only] [--purge-dir] [--dry-run] [--token-stdin]
+runpiper remove <instance_id>... [flags]
+runpiper remove --only <id|group>... [flags]
+runpiper remove --orphans [flags]
 ```
 
-- If `<instance_id>` exists on multiple hosts, pass `--host` to disambiguate.
-- **Orphan removal**: if you already removed the instance from `config/config.yaml`, `runpiper remove <instance_id> --host <host>` discovers `runner_dir` and `user` from the `# Managed by runpiper` header in `/etc/systemd/system/runpiper-<instance_id>.service`. The recorded GitHub URL selects the platform environment when it matches a single platform host.
+Flags: `[--wait-idle] [--wait-timeout 30m] [--force] [--local-only] [--purge-dir] [--dry-run] [--token-stdin]`
+
+- Target selection modes (`<instance_id>...`, `--only`, and `--orphans`) are mutually exclusive; specify exactly one.
+- Positional `<instance_id>` refuses cross-host ambiguity (pass `--host` to disambiguate); `--only <id|group>` selects all matching configured instances across the selected hosts (consistent with `apply`, `service`, and `clean`).
+- **Orphan removal**: if you already removed instances from `config/config.yaml`, `runpiper remove <id>... --host <host>` or `runpiper remove --orphans [--host <host>...]` discovers `runner_dir` and `user` from the `# Managed by runpiper` header in `/etc/systemd/system/runpiper-<instance_id>.service`. The recorded GitHub URL selects the platform environment when it matches a single platform host. Healthy hosts with zero orphans print `<host>: no orphan units` and exit `0`.
 - `--local-only` skips `config.sh remove` and clears local credential files (`.runner`, `.credentials`, `.credentials_rsaparams`, `.runpiper-meta.json`).
-- `--purge-dir` deletes `runner_dir` after validating safety and non-overlap with other instances and `cache_dir`.
+- `--purge-dir` deletes `runner_dir` after validating safety and non-overlap with `base_dir`, `cache_dir`, configured instances, and all valid orphan units on the host.
 
 ### `runpiper service <start|stop|restart>`
 
@@ -125,10 +133,22 @@ Editing `labels`, `runner_group`, `work_folder`, `ephemeral`, or `disable_update
 runpiper apply --host build-east --only internal-build-01 --reconfigure --wait-idle
 ```
 
-### Upgrading Binaries Explicitly
+### Upgrading Binaries
 
-Normal `apply` leaves existing binaries untouched (avoiding downgrade loops against runner self-updates). To replace binaries explicitly:
+Normal `apply` leaves existing binaries untouched (avoiding downgrade loops against runner self-updates). To upgrade only outdated runners without touching instances already at or newer than the target version:
+
+```bash
+runpiper apply --host build-east --only internal-build --upgrade --wait-idle
+```
+
+With `--upgrade`, instances whose installed version is newer than the configured version emit a warning and are skipped. To force-replace binaries unconditionally (including downgrading), use `--reinstall-binary`:
 
 ```bash
 runpiper apply --host build-east --only internal-build --reinstall-binary --wait-idle
+```
+
+To inspect exact unit and `.path` changes before applying:
+
+```bash
+runpiper apply --host build-east --dry-run --diff
 ```

@@ -151,6 +151,43 @@ func TestGetWithoutTokenSource(t *testing.T) {
 	}
 }
 
+func TestValidate(t *testing.T) {
+	t.Run("zero needed always succeeds", func(t *testing.T) {
+		unsetTokenEnv(t)
+		p := New(Options{Stdin: strings.NewReader(""), IsTerminal: func() bool { return false }})
+		if err := p.Validate(0); err != nil {
+			t.Fatalf("Validate(0) = %v", err)
+		}
+	})
+	t.Run("non-interactive single succeeds and multiple fails", func(t *testing.T) {
+		t.Setenv("RUNNER_TOKEN", "secret")
+		for _, useStdin := range []bool{false, true} {
+			p := New(Options{
+				TokenStdin: useStdin,
+				Stdin:      strings.NewReader("stdin-secret\n"),
+				IsTerminal: func() bool { t.Fatal("TTY should not be checked in non-interactive mode"); return false },
+			})
+			if err := p.Validate(1); err != nil {
+				t.Fatalf("Validate(1) TokenStdin=%t = %v", useStdin, err)
+			}
+			if err := p.Validate(2); err == nil || !strings.Contains(err.Error(), "one distinct token") {
+				t.Fatalf("Validate(2) TokenStdin=%t = %v", useStdin, err)
+			}
+		}
+	})
+	t.Run("interactive requires TTY", func(t *testing.T) {
+		unsetTokenEnv(t)
+		nonTTY := New(Options{Stdin: strings.NewReader(""), IsTerminal: func() bool { return false }})
+		if err := nonTTY.Validate(1); err == nil || !strings.Contains(err.Error(), "terminal is required") {
+			t.Fatalf("Validate(1) without TTY = %v", err)
+		}
+		tty := New(Options{Stdin: strings.NewReader(""), IsTerminal: func() bool { return true }})
+		if err := tty.Validate(3); err != nil {
+			t.Fatalf("Validate(3) with TTY = %v", err)
+		}
+	})
+}
+
 func TestRemovalUIURLFromGitHubURL(t *testing.T) {
 	for input, want := range map[string]string{
 		" https://github.com/Org/ ":                       "https://github.com/organizations/Org/settings/actions/runners",

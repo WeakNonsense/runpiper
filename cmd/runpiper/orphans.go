@@ -31,6 +31,28 @@ func shellArg(value string) string {
 
 func removeOrphanCommand(host, instanceID, configArg string) string {
 	var b strings.Builder
+	writeConfigPrefix(&b, configArg)
+	b.WriteString(" remove ")
+	b.WriteString(shellArg(instanceID))
+	b.WriteString(" --host ")
+	b.WriteString(shellArg(host))
+	b.WriteString(" --wait-idle")
+	return b.String()
+}
+
+func removeOrphansBulkCommand(hosts []string, configArg string) string {
+	var b strings.Builder
+	writeConfigPrefix(&b, configArg)
+	b.WriteString(" remove --orphans")
+	for _, host := range hosts {
+		b.WriteString(" --host ")
+		b.WriteString(shellArg(host))
+	}
+	b.WriteString(" --wait-idle")
+	return b.String()
+}
+
+func writeConfigPrefix(b *strings.Builder, configArg string) {
 	b.WriteString("runpiper")
 	if configArg != "" {
 		if strings.HasPrefix(configArg, "-") {
@@ -40,12 +62,6 @@ func removeOrphanCommand(host, instanceID, configArg string) string {
 		}
 		b.WriteString(shellArg(configArg))
 	}
-	b.WriteString(" remove ")
-	b.WriteString(shellArg(instanceID))
-	b.WriteString(" --host ")
-	b.WriteString(shellArg(host))
-	b.WriteString(" --wait-idle")
-	return b.String()
 }
 
 func orphanState(unit runner.OrphanUnit) string {
@@ -59,9 +75,7 @@ func orphanState(unit runner.OrphanUnit) string {
 func orphanDetail(unit runner.OrphanUnit) (id, detail string, removable bool) {
 	id, err := unit.RemovableID()
 	if err != nil {
-		msg := strings.TrimPrefix(err.Error(), unit.UnitName+": ")
-		msg = strings.TrimSuffix(msg, " in "+unit.UnitName)
-		return "", msg, false
+		return "", unit.SanitizedError(), false
 	}
 	return id, fmt.Sprintf("user=%s dir=%s", unit.Metadata.User, unit.Metadata.RunnerDir), true
 }
@@ -83,6 +97,8 @@ func printApplyOrphans(w io.Writer, orphans []runner.HostOrphans, configArg stri
 		return err
 	}
 	var commands []string
+	var removableHosts []string
+	seenHost := make(map[string]bool)
 	var manual []string
 	for _, host := range orphans {
 		for _, unit := range host.Units {
@@ -92,6 +108,10 @@ func printApplyOrphans(w io.Writer, orphans []runner.HostOrphans, configArg stri
 			}
 			if ok {
 				commands = append(commands, removeOrphanCommand(host.Host, id, configArg))
+				if !seenHost[host.Host] {
+					seenHost[host.Host] = true
+					removableHosts = append(removableHosts, host.Host)
+				}
 			} else {
 				manual = append(manual, fmt.Sprintf("%s on %s", unit.UnitName, host.Host))
 			}
@@ -112,6 +132,15 @@ func printApplyOrphans(w io.Writer, orphans []runner.HostOrphans, configArg stri
 		}
 		for _, command := range commands {
 			if _, err := fmt.Fprintf(w, "  %s\n", command); err != nil {
+				return err
+			}
+		}
+		if len(commands) >= 2 {
+			bulkHeading := "Or remove all removable orphans across these hosts at once:"
+			if len(removableHosts) == 1 {
+				bulkHeading = fmt.Sprintf("Or remove all removable orphans on %s at once:", removableHosts[0])
+			}
+			if _, err := fmt.Fprintf(w, "\n%s\n  %s\n", bulkHeading, removeOrphansBulkCommand(removableHosts, configArg)); err != nil {
 				return err
 			}
 		}

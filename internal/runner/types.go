@@ -133,12 +133,15 @@ type ApplyOptions struct {
 	Hosts, Only []string
 	IdleOptions
 	DryRun, Reconfigure, ReinstallBinary, Replace, CreateUsers, TokenStdin bool
+	Diff, Upgrade                                                          bool
 	Tarball                                                                string
 }
 
 type RemoveOptions struct {
-	Hosts      []string
-	InstanceID string
+	Hosts       []string
+	InstanceIDs []string
+	Only        []string
+	Orphans     bool
 	IdleOptions
 	LocalOnly, PurgeDir, DryRun, TokenStdin bool
 }
@@ -182,6 +185,7 @@ type CleanOptions struct {
 type RunnerSummary struct {
 	Host, InstanceID string
 	Actions          []string
+	Diff             string
 	Err              error
 }
 

@@ -38,4 +38,6 @@
 ## Cleanup & Path Safety
 
 - `clean --work` and `clean --diag` execute strictly as the non-root runner `user` (never root), verify that neither `runner_dir` nor the target subdirectory is a symlink, verify `.runner`'s actual `workFolder` matches config before `--work` cleanup, and use `find -P`.
-- `remove --purge-dir` re-validates protected system paths, ensures the target directory does not overlap `cache_dir` or any other configured instance on that host, and refuses to delete symlinks.
+- `remove --purge-dir` re-validates protected system paths, ensures the target directory does not overlap `base_dir`, `cache_dir`, any other configured instance, or any valid orphan unit on that host, and refuses to delete symlinks.
+- `apply --diff` never prints raw `.env` file contents (emitting only a redacted summary) and sanitizes control characters, terminal escape sequences, invalid UTF-8, and binary or oversized remote content before writing to `stdout`.
+- `status --json` never emits raw `.env`, `.path`, `.runner`, or unit file contents, and omits `instance_id`, `user`, and `runner_dir` for orphan units that fail ownership metadata validation.

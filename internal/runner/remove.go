@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,6 +70,18 @@ func (u OrphanUnit) RemovableID() (string, error) {
 	return id, nil
 }
 
+// SanitizedError returns a clean, untrusted-metadata-free error description for
+// an unremovable orphan unit, or empty string when the unit is removable.
+func (u OrphanUnit) SanitizedError() string {
+	_, err := u.RemovableID()
+	if err == nil {
+		return ""
+	}
+	msg := strings.TrimPrefix(err.Error(), u.UnitName+": ")
+	msg = strings.TrimSuffix(msg, " in "+u.UnitName)
+	return msg
+}
+
 func findOrphan(host HostProbe, id string) (OrphanUnit, error) {
 	name := (config.RunnerSpec{InstanceID: id}).UnitName()
 	for _, unit := range host.OrphanUnits {
@@ -86,104 +100,378 @@ func findOrphan(host HostProbe, id string) (OrphanUnit, error) {
 	return OrphanUnit{}, fmt.Errorf("no managed unit %s on %s", name, host.Host.Name)
 }
 
-func orphanProbe(ctx context.Context, t transport.Transport, host config.HostSpec, unit OrphanUnit) (InstanceProbe, error) {
-	spec := config.RunnerSpec{
-		Host: host.Name, InstanceID: unit.Metadata.InstanceID, RunnerDir: unit.Metadata.RunnerDir, User: unit.Metadata.User,
-	}
-	nonce := probeNonce()
-	result, err := execProbe(ctx, t, transport.ExecRequest{
-		Script: frameScript + `
+const orphanBatchProbeScript = frameScript + `
 nonce=$1 sizes=false
-runner_section orphan "$2" ""
+shift
+index=0
+while [ "$#" -gt 0 ]; do
+	runner_section "o.$index" "$1" ""
+	index=$((index + 1))
+	shift
+done
 begin done
 end done
-`,
-		Args: []string{nonce, spec.RunnerDir}, AsRoot: true,
+`
+
+func orphanProbeBatch(ctx context.Context, t transport.Transport, host config.HostSpec, units []OrphanUnit) ([]InstanceProbe, error) {
+	if len(units) == 0 {
+		return nil, nil
+	}
+	nonce := probeNonce()
+	args := make([]string, 0, len(units)+1)
+	args = append(args, nonce)
+	for _, unit := range units {
+		args = append(args, unit.Metadata.RunnerDir)
+	}
+	result, err := execProbe(ctx, t, transport.ExecRequest{
+		Script: orphanBatchProbeScript,
+		Args:   args,
+		AsRoot: true,
 	})
 	if err != nil {
-		return InstanceProbe{}, err
+		return nil, err
 	}
 	sections, err := parseSections(result.Stdout, nonce)
 	if err != nil {
-		return InstanceProbe{}, err
+		return nil, err
 	}
-	if _, ok := sections["orphan.state"]; !ok {
-		return InstanceProbe{}, fmt.Errorf("probe omitted orphan %s", unit.UnitName)
+	probes := make([]InstanceProbe, len(units))
+	for i, unit := range units {
+		tag := "o." + strconv.Itoa(i)
+		if _, ok := sections[tag+".state"]; !ok {
+			return nil, fmt.Errorf("probe omitted orphan %s", unit.UnitName)
+		}
+		spec := config.RunnerSpec{
+			Host: host.Name, InstanceID: unit.Metadata.InstanceID, RunnerDir: unit.Metadata.RunnerDir, User: unit.Metadata.User,
+		}
+		p := parseInstance(spec, sections, tag)
+		p.Unit = UnitState{Exists: true, ActiveState: unit.ActiveState, UnitFileState: unit.UnitFileState, Content: unit.content}
+		p.Busy = unit.Busy
+		probes[i] = p
 	}
-	p := parseInstance(spec, sections, "orphan")
-	p.Unit = UnitState{Exists: true, ActiveState: unit.ActiveState, UnitFileState: unit.UnitFileState, Content: unit.content}
-	p.Busy = unit.Busy
-	return p, nil
+	return probes, nil
 }
 
-func (m *Manager) Remove(ctx context.Context, options RemoveOptions) error {
-	hostSpec, configured, err := m.singleTarget(options.Hosts, options.InstanceID)
-	if err != nil {
-		return err
+type removeTarget struct {
+	id         string
+	configured bool
+}
+
+type removePlan struct {
+	probe       InstanceProbe
+	spec        config.RunnerSpec
+	configured  bool
+	noOp        bool
+	removeToken tokenRequest
+	summary     RunnerSummary
+}
+
+func (m *Manager) Remove(ctx context.Context, options RemoveOptions) ([]RunnerSummary, error) {
+	modes := 0
+	if len(options.InstanceIDs) > 0 {
+		modes++
 	}
-	hosts := m.inspectHosts(ctx, []config.HostSpec{hostSpec}, ProbeOptions{RequirePrivilege: true})
-	defer closeHosts(hosts)
-	host := hosts[0]
-	if host.Err != nil {
-		return fmt.Errorf("%s: %w", host.Host.Name, host.Err)
+	if len(options.Only) > 0 {
+		modes++
 	}
-	var p InstanceProbe
-	if configured {
-		for _, probe := range host.Instances {
-			if probe.Spec.InstanceID == options.InstanceID {
-				p = probe
-				break
+	if options.Orphans {
+		modes++
+	}
+	switch {
+	case modes == 0:
+		return nil, fmt.Errorf("specify one or more instance IDs, --only, or --orphans")
+	case modes > 1:
+		return nil, fmt.Errorf("instance IDs, --only, and --orphans are mutually exclusive")
+	}
+
+	var hosts []config.HostSpec
+	var perHostTargets map[string][]removeTarget
+	var err error
+	switch {
+	case len(options.Only) > 0:
+		var selected map[string]map[string]bool
+		hosts, selected, err = m.selectTargets(options.Hosts, options.Only)
+		if err != nil {
+			return nil, err
+		}
+		perHostTargets = make(map[string][]removeTarget, len(hosts))
+		for _, host := range hosts {
+			for _, spec := range host.Instances {
+				if selected[host.Name][spec.InstanceID] {
+					perHostTargets[host.Name] = append(perHostTargets[host.Name], removeTarget{id: spec.InstanceID, configured: true})
+				}
 			}
 		}
-	} else {
-		orphan, err := findOrphan(host.HostProbe, options.InstanceID)
+	case len(options.InstanceIDs) > 0:
+		hosts, perHostTargets, err = m.resolvePositionalRemoveTargets(options.Hosts, options.InstanceIDs)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		p, err = orphanProbe(ctx, host.transport, host.Host, orphan)
+	case options.Orphans:
+		hosts, err = m.Config.SelectHosts(options.Hosts)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return m.removeInstance(ctx, host, p, configured, options)
+
+	inspected := m.inspectHosts(ctx, hosts, ProbeOptions{RequirePrivilege: true})
+	defer closeHosts(inspected)
+
+	plans := make([][]removePlan, len(inspected))
+	distinct := make(map[[2]string]bool)
+	for i, host := range inspected {
+		if host.Err != nil {
+			continue
+		}
+		hostPlans := m.planHostRemove(ctx, host, perHostTargets[host.Host.Name], options)
+		for _, plan := range hostPlans {
+			if plan.summary.Err == nil && plan.removeToken.purpose != "" {
+				distinct[[2]string{plan.removeToken.purpose, config.NormalizeURL(plan.removeToken.targetURL)}] = true
+			}
+		}
+		plans[i] = hostPlans
+	}
+
+	var provider *token.Provider
+	if !options.DryRun && len(distinct) > 0 {
+		provider = m.tokenProvider(options.TokenStdin)
+		if err := provider.Validate(len(distinct)); err != nil {
+			var failed []RunnerSummary
+			for i, host := range inspected {
+				if host.Err != nil {
+					failed = append(failed, RunnerSummary{Host: host.Host.Name, Err: host.Err})
+					continue
+				}
+				for _, plan := range plans[i] {
+					if plan.summary.Err != nil {
+						failed = append(failed, plan.summary)
+					}
+				}
+			}
+			if len(failed) > 0 {
+				return failed, errors.Join(m.report(failed), err)
+			}
+			return nil, err
+		}
+	}
+
+	var results []RunnerSummary
+	for i, host := range inspected {
+		if host.Err != nil {
+			results = append(results, RunnerSummary{Host: host.Host.Name, Err: host.Err})
+			continue
+		}
+		for _, plan := range plans[i] {
+			if plan.summary.Err == nil && !plan.noOp && !options.DryRun {
+				if err := ctx.Err(); err != nil {
+					plan.summary.Err = err
+				} else {
+					plan.summary.Err = m.executeRemoveOne(ctx, host.transport, &plan, provider, len(distinct), options)
+				}
+			}
+			results = append(results, plan.summary)
+		}
+	}
+	return results, m.report(results)
 }
 
-func (m *Manager) removeInstance(ctx context.Context, host inspectedHost, p InstanceProbe, configured bool, options RemoveOptions) (err error) {
-	spec, t := p.Spec, host.transport
+func (m *Manager) resolvePositionalRemoveTargets(hostNames, ids []string) ([]config.HostSpec, map[string][]removeTarget, error) {
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if !instanceIDPattern.MatchString(id) {
+			return nil, nil, fmt.Errorf("invalid instance ID %q", id)
+		}
+		if seen[id] {
+			return nil, nil, fmt.Errorf("duplicate instance ID %q", id)
+		}
+		seen[id] = true
+	}
+	hosts, err := m.Config.SelectHosts(hostNames)
+	if err != nil {
+		return nil, nil, err
+	}
+	perHost := make(map[string][]removeTarget)
+	for _, id := range ids {
+		var matches []string
+		for _, host := range hosts {
+			for _, spec := range host.Instances {
+				if spec.InstanceID == id {
+					matches = append(matches, host.Name)
+					break
+				}
+			}
+		}
+		switch {
+		case len(matches) == 1:
+			perHost[matches[0]] = append(perHost[matches[0]], removeTarget{id: id, configured: true})
+		case len(matches) > 1:
+			return nil, nil, fmt.Errorf("instance %q matches hosts %s; specify one --host", id, strings.Join(matches, ", "))
+		case len(hosts) != 1:
+			return nil, nil, fmt.Errorf("instance %q is not configured; specify one --host to look for its managed unit", id)
+		default:
+			perHost[hosts[0].Name] = append(perHost[hosts[0].Name], removeTarget{id: id, configured: false})
+		}
+	}
+	selected := slices.DeleteFunc(slices.Clone(hosts), func(host config.HostSpec) bool {
+		return len(perHost[host.Name]) == 0
+	})
+	return selected, perHost, nil
+}
+
+func (m *Manager) planHostRemove(ctx context.Context, host inspectedHost, targets []removeTarget, options RemoveOptions) []removePlan {
+	if options.Orphans {
+		return m.planHostOrphansRemove(ctx, host, options)
+	}
+
+	// Collect any unconfigured positional IDs to probe in a single batch.
+	var orphanUnits []OrphanUnit
+	orphanIndex := make(map[string]int)
+	orphanLookupErr := make(map[string]error)
+	for _, target := range targets {
+		if target.configured {
+			continue
+		}
+		unit, err := findOrphan(host.HostProbe, target.id)
+		if err != nil {
+			orphanLookupErr[target.id] = err
+			continue
+		}
+		orphanIndex[target.id] = len(orphanUnits)
+		orphanUnits = append(orphanUnits, unit)
+	}
+
+	var orphanProbes []InstanceProbe
+	var batchErr error
+	if len(orphanUnits) > 0 {
+		orphanProbes, batchErr = orphanProbeBatch(ctx, host.transport, host.Host, orphanUnits)
+	}
+
+	plans := make([]removePlan, 0, len(targets))
+	for _, target := range targets {
+		if target.configured {
+			var found InstanceProbe
+			for _, probe := range host.Instances {
+				if probe.Spec.InstanceID == target.id {
+					found = probe
+					break
+				}
+			}
+			plans = append(plans, m.planRemoveOne(ctx, host, found, true, options))
+			continue
+		}
+		if err := orphanLookupErr[target.id]; err != nil {
+			plans = append(plans, removePlan{summary: RunnerSummary{Host: host.Host.Name, InstanceID: target.id, Err: err}})
+			continue
+		}
+		if batchErr != nil {
+			plans = append(plans, removePlan{summary: RunnerSummary{Host: host.Host.Name, InstanceID: target.id, Err: batchErr}})
+			continue
+		}
+		plans = append(plans, m.planRemoveOne(ctx, host, orphanProbes[orphanIndex[target.id]], false, options))
+	}
+	return plans
+}
+
+func (m *Manager) planHostOrphansRemove(ctx context.Context, host inspectedHost, options RemoveOptions) []removePlan {
+	if len(host.OrphanUnits) == 0 {
+		return []removePlan{{
+			noOp:    true,
+			summary: RunnerSummary{Host: host.Host.Name, Actions: []string{"no orphan units"}},
+		}}
+	}
+
+	type entry struct {
+		unit      OrphanUnit
+		id        string
+		errDetail string
+		probeIdx  int
+	}
+	entries := make([]entry, len(host.OrphanUnits))
+	var removableUnits []OrphanUnit
+	for i, unit := range host.OrphanUnits {
+		id, err := unit.RemovableID()
+		if err != nil {
+			entries[i] = entry{unit: unit, errDetail: unit.SanitizedError(), probeIdx: -1}
+			continue
+		}
+		entries[i] = entry{unit: unit, id: id, probeIdx: len(removableUnits)}
+		removableUnits = append(removableUnits, unit)
+	}
+
+	var orphanProbes []InstanceProbe
+	var batchErr error
+	if len(removableUnits) > 0 {
+		orphanProbes, batchErr = orphanProbeBatch(ctx, host.transport, host.Host, removableUnits)
+	}
+
+	plans := make([]removePlan, 0, len(entries))
+	for _, e := range entries {
+		if e.probeIdx < 0 {
+			plans = append(plans, removePlan{
+				summary: RunnerSummary{Host: host.Host.Name, InstanceID: e.unit.UnitName, Err: errors.New(e.errDetail)},
+			})
+			continue
+		}
+		if batchErr != nil {
+			plans = append(plans, removePlan{
+				summary: RunnerSummary{Host: host.Host.Name, InstanceID: e.id, Err: batchErr},
+			})
+			continue
+		}
+		plans = append(plans, m.planRemoveOne(ctx, host, orphanProbes[e.probeIdx], false, options))
+	}
+	return plans
+}
+
+func (m *Manager) planRemoveOne(ctx context.Context, host inspectedHost, p InstanceProbe, configured bool, options RemoveOptions) removePlan {
+	spec := p.Spec
+	plan := removePlan{
+		probe:      p,
+		spec:       spec,
+		configured: configured,
+		summary:    RunnerSummary{Host: host.Host.Name, InstanceID: spec.InstanceID},
+	}
+
 	if p.DirExists && !p.DirReadable {
-		return fmt.Errorf("runner directory %s is unreadable", spec.RunnerDir)
+		plan.summary.Err = fmt.Errorf("runner directory %s is unreadable", spec.RunnerDir)
+		return plan
 	}
 	if configured && p.Unit.Exists {
 		metadata, managed, err := systemd.ParseManagedHeader(p.Unit.Content)
 		if err != nil || !managed || metadata != (systemd.UnitMetadata{
 			InstanceID: spec.InstanceID, RunnerDir: spec.RunnerDir, User: spec.User,
 		}) {
-			return fmt.Errorf("ownership of %s does not match the configured instance", spec.UnitPath())
+			plan.summary.Err = fmt.Errorf("ownership of %s does not match the configured instance", spec.UnitPath())
+			return plan
 		}
 	}
 	if options.PurgeDir {
-		if err := validatePurge(host.Host, spec); err != nil {
-			return err
+		if err := validatePurge(host.Host, host.OrphanUnits, spec); err != nil {
+			plan.summary.Err = err
+			return plan
 		}
-		if err := execRoot(ctx, t, purgeGuard, spec.RunnerDir, spec.User); err != nil {
-			return fmt.Errorf("verify purge directory: %w", err)
+		if err := execRoot(ctx, host.transport, purgeGuard, spec.RunnerDir, spec.User); err != nil {
+			plan.summary.Err = fmt.Errorf("verify purge directory: %w", err)
+			return plan
 		}
 	}
 
-	var request tokenRequest
 	if !options.LocalOnly && (p.RunnerExists || p.CredentialsExist) {
 		if p.Runner == nil {
-			return fmt.Errorf("cannot determine removal URL from .runner; use --local-only to clear local registration")
+			plan.summary.Err = fmt.Errorf("cannot determine removal URL from .runner; use --local-only to clear local registration")
+			return plan
 		}
-		url := p.Runner.GitHubURL
-		uiURL := token.RemovalUIURLFromGitHubURL(url)
+		rawURL := p.Runner.GitHubURL
+		uiURL := token.RemovalUIURLFromGitHubURL(rawURL)
 		if uiURL == "" {
-			return fmt.Errorf("invalid removal URL in .runner")
+			plan.summary.Err = fmt.Errorf("invalid removal URL in .runner")
+			return plan
 		}
 		if !configured {
-			spec.Env, spec.UnsetEnv = m.Config.ResolveOrphanEnv(host.Host.Name, url)
+			spec.Env, spec.UnsetEnv = m.Config.ResolveOrphanEnv(host.Host.Name, rawURL)
+			plan.spec = spec
 		}
-		request = tokenRequest{removal, url, uiURL}
+		plan.removeToken = tokenRequest{removal, rawURL, uiURL}
 	}
 
 	if options.DryRun {
@@ -194,34 +482,36 @@ func (m *Manager) removeInstance(ctx context.Context, host inspectedHost, p Inst
 		actions := []string{action}
 		if options.LocalOnly {
 			actions = append(actions, "clear local registration")
-		} else if request.purpose != "" {
-			actions = append(actions, "request removal token at "+request.uiURL, "unregister runner")
+		} else if plan.removeToken.purpose != "" {
+			actions = append(actions, "request removal token at "+plan.removeToken.uiURL, "unregister runner")
 		}
 		if options.PurgeDir {
 			actions = append(actions, "purge "+spec.RunnerDir)
 		}
-		return m.report([]RunnerSummary{{Host: host.Host.Name, InstanceID: spec.InstanceID, Actions: actions}})
+		plan.summary.Actions = actions
 	}
+	return plan
+}
 
+func (m *Manager) executeRemoveOne(ctx context.Context, t transport.Transport, plan *removePlan, provider *token.Provider, distinct int, options RemoveOptions) (err error) {
+	p, spec := plan.probe, plan.spec
 	if err := m.ensureIdle(ctx, t, spec.UnitName(), p.Busy, options.IdleOptions); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var provider *token.Provider
 	var secret string
-	if request.purpose != "" {
-		provider = m.tokenProvider(options.TokenStdin)
-		var err error
-		secret, err = provider.Get(request.purpose, request.targetURL, request.uiURL, 1)
+	if plan.removeToken.purpose != "" {
+		secret, err = provider.Get(plan.removeToken.purpose, plan.removeToken.targetURL, plan.removeToken.uiURL, distinct)
 		if err != nil {
 			return err
 		}
 	}
 
 	unit := spec.UnitName()
-	if p.Unit.Exists || p.Unit.ActiveState == "active" || p.Unit.ActiveState == "activating" || p.Unit.ActiveState == "deactivating" {
+	unitActive := p.Unit.ActiveState == "active" || p.Unit.ActiveState == "activating" || p.Unit.ActiveState == "deactivating"
+	if p.Unit.Exists || unitActive {
 		if err := changeService(ctx, t, unit, ServiceStop, options.Force); err != nil {
 			return err
 		}
@@ -234,7 +524,7 @@ func (m *Manager) removeInstance(ctx context.Context, host inspectedHost, p Inst
 	if err := rootCommand(ctx, t, "rm", "-f", "--", spec.UnitPath(), systemd.PendingMarkerPath(spec.InstanceID)); err != nil {
 		return err
 	}
-	if !configured {
+	if !plan.configured {
 		defer func() {
 			if err == nil {
 				return
@@ -258,14 +548,35 @@ func (m *Manager) removeInstance(ctx context.Context, host inspectedHost, p Inst
 		if err := clearRegistration(ctx, t, spec); err != nil {
 			return err
 		}
-	} else if provider != nil {
+	} else if plan.removeToken.purpose != "" {
 		if err := runnerConfig(ctx, t, spec, secret, provider.Secrets(), "remove", "--unattended"); err != nil {
 			return fmt.Errorf("unregister runner: %w", err)
 		}
 	}
 	if options.PurgeDir {
-		return execRoot(ctx, t, purgeGuard+`rm -rf -- "$1"`, spec.RunnerDir, spec.User)
+		if err := execRoot(ctx, t, purgeGuard+`rm -rf -- "$1"`, spec.RunnerDir, spec.User); err != nil {
+			return err
+		}
 	}
+
+	var actions []string
+	switch {
+	case p.Unit.Exists:
+		actions = append(actions, "stop and disable unit, remove unit and pending marker, reload systemd")
+	case unitActive:
+		actions = append(actions, "stop unit, remove pending marker, reload systemd")
+	default:
+		actions = append(actions, "remove pending marker, reload systemd")
+	}
+	if options.LocalOnly && p.DirExists {
+		actions = append(actions, "clear local registration")
+	} else if plan.removeToken.purpose != "" {
+		actions = append(actions, "unregister runner")
+	}
+	if options.PurgeDir {
+		actions = append(actions, "purge "+spec.RunnerDir)
+	}
+	plan.summary.Actions = actions
 	return nil
 }
 
@@ -285,7 +596,7 @@ func clearRegistration(ctx context.Context, t transport.Transport, spec config.R
 	return err
 }
 
-func validatePurge(host config.HostSpec, spec config.RunnerSpec) error {
+func validatePurge(host config.HostSpec, orphans []OrphanUnit, spec config.RunnerSpec) error {
 	if err := config.ValidateRunnerDir(spec.RunnerDir); err != nil {
 		return err
 	}
@@ -306,6 +617,15 @@ func validatePurge(host config.HostSpec, spec config.RunnerSpec) error {
 			return fmt.Errorf("runner_dir %q is the base_dir", spec.RunnerDir)
 		case other.InstanceID != spec.InstanceID && pathsOverlap(spec.RunnerDir, other.RunnerDir):
 			return fmt.Errorf("runner_dir %q overlaps instance %q at %q", spec.RunnerDir, other.InstanceID, other.RunnerDir)
+		}
+	}
+	for _, orphan := range orphans {
+		id, err := orphan.RemovableID()
+		if err != nil || id == spec.InstanceID {
+			continue
+		}
+		if pathsOverlap(spec.RunnerDir, orphan.Metadata.RunnerDir) {
+			return fmt.Errorf("runner_dir %q overlaps orphan instance %q at %q", spec.RunnerDir, id, orphan.Metadata.RunnerDir)
 		}
 	}
 	return nil
