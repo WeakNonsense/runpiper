@@ -73,7 +73,7 @@ func orphanProbe(ctx context.Context, t transport.Transport, host config.HostSpe
 		Host: host.Name, InstanceID: unit.Metadata.InstanceID, RunnerDir: unit.Metadata.RunnerDir, User: unit.Metadata.User,
 	}
 	nonce := probeNonce()
-	result, err := t.Exec(ctx, transport.ExecRequest{
+	result, err := execProbe(ctx, t, transport.ExecRequest{
 		Script: frameScript + `
 nonce=$1 sizes=false
 runner_section orphan "$2" ""
@@ -162,6 +162,9 @@ func (m *Manager) removeInstance(ctx context.Context, host inspectedHost, p Inst
 		if uiURL == "" {
 			return fmt.Errorf("invalid removal URL in .runner")
 		}
+		if !configured {
+			spec.Env, spec.UnsetEnv = m.Config.ResolveOrphanEnv(host.Host.Name, url)
+		}
 		request = tokenRequest{removal, url, uiURL}
 	}
 
@@ -183,6 +186,9 @@ func (m *Manager) removeInstance(ctx context.Context, host inspectedHost, p Inst
 	}
 
 	if err := m.ensureIdle(ctx, t, spec.UnitName(), p.Busy, options.IdleOptions); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	var provider *token.Provider

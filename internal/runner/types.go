@@ -73,6 +73,14 @@ type InstanceProbe struct {
 	ListenerExists   bool
 	RunSvcSynced     bool
 	runSvcOwner      string
+	DotEnvOK         bool
+	DotEnvContent    string
+	DotEnvMode       string
+	DotEnvOwner      string
+	DotPathOK        bool
+	DotPathContent   string
+	DotPathMode      string
+	DotPathOwner     string
 	InstalledVersion string
 	Unit             UnitState
 	Busy             bool

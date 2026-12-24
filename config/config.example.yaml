@@ -6,6 +6,17 @@ defaults:
   work_folder: _work
   arch: auto
   runner_group: Default
+  # Set a runtime PATH for all runners, or omit path to keep the runner's .path.
+  path: /usr/local/bin:/usr/bin:/bin
+  env:
+    # Use both cases across clients. Keep proxy credentials out of YAML.
+    http_proxy: http://proxy.corp.example:3128
+    HTTP_PROXY: http://proxy.corp.example:3128
+    https_proxy: http://proxy.corp.example:3128
+    HTTPS_PROXY: http://proxy.corp.example:3128
+    no_proxy: localhost,127.0.0.1,.corp.example
+    NO_PROXY: localhost,127.0.0.1,.corp.example
+    # LANG: C.UTF-8
   systemd:
     timeout_stop_sec: 5min
 
@@ -13,6 +24,18 @@ platforms:
   ghes:
     host: github.corp.example
     version: "2.338.2"
+    env:
+      # Clear inherited and host-process proxy settings for this platform.
+      http_proxy: null
+      HTTP_PROXY: null
+      https_proxy: null
+      HTTPS_PROXY: null
+      all_proxy: null
+      ALL_PROXY: null
+      # Optional root-owned CA bundle on the target. Node uses its own setting.
+      # SSL_CERT_FILE: /etc/runpiper/corp-ca.pem
+      # CURL_CA_BUNDLE: /etc/runpiper/corp-ca.pem
+      # NODE_EXTRA_CA_CERTS: /etc/runpiper/corp-ca.pem
     # Optional intranet mirror. Supply the real digest for the selected
     # architecture and version. Use per-runner overrides for different assets.
     # download_url: "https://artifacts.corp.example/actions/actions-runner-linux-{arch}-{version}.tar.gz"
@@ -56,6 +79,7 @@ hosts:
     local: true       # Run the CLI on this Linux system to select this host.
     base_dir: /srv/runpiper-public
     user: runner_public
+    path: ""          # Clear defaults.path and leave .path unmanaged.
     runners:
       - id: public-project
         platform: github

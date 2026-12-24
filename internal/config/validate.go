@@ -120,6 +120,9 @@ func (s rawSettings) validate() error {
 			return err
 		}
 	}
+	if s.Path != nil && hasControl(*s.Path) {
+		return fmt.Errorf("path contains a control character")
+	}
 	if err := validateEnv(s.Env); err != nil {
 		return err
 	}
@@ -207,13 +210,23 @@ func (r RunnerSpec) validateInstance() error {
 	return nil
 }
 
-func validateEnv(env map[string]string) error {
+func validateEnv(env map[string]*string) error {
 	for _, key := range slices.Sorted(maps.Keys(env)) {
 		if !envKeyPattern.MatchString(key) {
 			return fmt.Errorf("invalid env key %q", key)
 		}
-		if strings.ContainsAny(env[key], "\r\n") {
+		if key == "PATH" {
+			return fmt.Errorf("env key %q is reserved; use the path field", key)
+		}
+		value := env[key]
+		if value == nil {
+			continue
+		}
+		if strings.ContainsAny(*value, "\r\n") {
 			return fmt.Errorf("env value for %q contains a line break", key)
+		}
+		if strings.ContainsRune(*value, '\x00') {
+			return fmt.Errorf("env value for %q contains a NUL character", key)
 		}
 	}
 	return nil

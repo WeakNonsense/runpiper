@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"path"
 	"slices"
 	"strings"
@@ -30,6 +31,7 @@ type applyPlan struct {
 	unit  string
 
 	createUser, install, register, unregister, stop, syncRunSvc bool
+	syncDotEnv, syncDotPath                                     bool
 	removeToken, registerToken                                  tokenRequest
 	summary                                                     RunnerSummary
 }
@@ -89,7 +91,11 @@ func (m *Manager) Apply(ctx context.Context, options ApplyOptions) ([]RunnerSumm
 		}
 		for _, plan := range plans[i] {
 			if plan.summary.Err == nil && !options.DryRun {
-				plan.summary.Err = m.executeApply(ctx, host.transport, plan, local, provider, len(distinct), options)
+				if err := ctx.Err(); err != nil {
+					plan.summary.Err = err
+				} else {
+					plan.summary.Err = m.executeApply(ctx, host.transport, &plan, local, provider, len(distinct), options)
+				}
 			}
 			results = append(results, plan.summary)
 		}
@@ -171,17 +177,30 @@ func (m *Manager) planApply(ctx context.Context, host inspectedHost, p InstanceP
 	if plan.summary.Err != nil {
 		return plan
 	}
-	plan.syncRunSvc = plan.register || plan.install || !p.RunSvcSynced || p.runSvcOwner != spec.User+":"+plan.group
+	plan.planRunnerFiles()
 	plan.unit, plan.summary.Err = systemd.RenderUnit(spec, plan.group)
 	if plan.summary.Err != nil {
 		return plan
 	}
-	if p.Unit.Exists && p.Busy && !plan.stop && !options.WaitIdle && !options.Force && needsUnitRestart(p.Unit, plan.unit) {
+	if p.Unit.Exists && p.Busy && !plan.stop && !options.WaitIdle && !options.Force && plan.needsRuntimeRestart() {
 		plan.summary.Actions = []string{"warning: runner is busy; skipping unit update"}
 		return plan
 	}
 	plan.summary.Actions = plan.actions(options)
 	return plan
+}
+
+func (p *applyPlan) planRunnerFiles() {
+	owner := p.spec.User + ":" + p.group
+	probe := p.probe
+	p.syncRunSvc = p.register || p.install || !probe.RunSvcSynced || probe.runSvcOwner != owner
+	p.syncDotEnv = p.register || !probe.DotEnvOK || probe.DotEnvContent != "" || probe.DotEnvMode != "644" || probe.DotEnvOwner != owner
+	p.syncDotPath = p.spec.Path != "" && (p.register || !probe.DotPathOK || probe.DotPathContent != p.spec.Path+"\n" ||
+		probe.DotPathMode != "644" || probe.DotPathOwner != owner)
+}
+
+func (p applyPlan) needsRuntimeRestart() bool {
+	return needsUnitRestart(p.probe.Unit, p.unit) || p.syncDotEnv || p.syncDotPath
 }
 
 func (p applyPlan) actions(options ApplyOptions) []string {
@@ -219,14 +238,28 @@ func (p applyPlan) actions(options ApplyOptions) []string {
 		actions = append(actions, "sync runsvc.sh")
 	}
 	switch {
-	case !p.probe.Unit.Exists:
-		actions = append(actions, "write unit, reload systemd, enable and start")
-	case needsUnitRestart(p.probe.Unit, p.unit):
-		action := "mark pending, converge unit, reload systemd, enable and restart"
-		if !options.Force {
-			action = "check idle, " + action
+	case !p.probe.Unit.Exists || p.needsRuntimeRestart():
+		var steps []string
+		if p.probe.Unit.Exists && !options.Force {
+			steps = append(steps, "check idle")
 		}
-		actions = append(actions, action)
+		steps = append(steps, "mark pending")
+		if p.syncDotEnv {
+			steps = append(steps, "sync .env")
+		}
+		if p.syncDotPath {
+			steps = append(steps, "sync .path")
+		}
+		if !p.probe.Unit.Exists || p.probe.Unit.Content != p.unit {
+			steps = append(steps, "write unit")
+		}
+		steps = append(steps, "restore unit context", "reload systemd")
+		if p.probe.Unit.Exists {
+			steps = append(steps, "enable and restart")
+		} else {
+			steps = append(steps, "enable and start")
+		}
+		actions = append(actions, strings.Join(append(steps, "clear pending"), ", "))
 	default:
 		if p.probe.Unit.UnitFileState != "enabled" {
 			actions = append(actions, "enable unit")
@@ -275,17 +308,21 @@ if ! id -u -- "$1" >/dev/null 2>&1; then
 fi
 `
 
-func (m *Manager) executeApply(ctx context.Context, t transport.Transport, plan applyPlan, local localTarball, provider *token.Provider, distinct int, options ApplyOptions) error {
+func (m *Manager) executeApply(ctx context.Context, t transport.Transport, plan *applyPlan, local localTarball, provider *token.Provider, distinct int, options ApplyOptions) error {
 	if len(plan.summary.Actions) == 0 || strings.HasPrefix(plan.summary.Actions[0], "warning:") {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	spec := plan.spec
-	unit := plan.probe.Unit
-	busy := plan.probe.Busy
 	if plan.stop {
-		if err := m.ensureIdle(ctx, t, spec.UnitName(), busy, options.IdleOptions); err != nil {
+		if err := m.ensureIdle(ctx, t, spec.UnitName(), plan.probe.Busy, options.IdleOptions); err != nil {
 			return err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	var secret string
 	var err error
@@ -307,20 +344,30 @@ func (m *Manager) executeApply(ctx context.Context, t transport.Transport, plan 
 		if err != nil {
 			return err
 		}
+		plan.planRunnerFiles()
 		plan.unit, err = systemd.RenderUnit(spec, plan.group)
 		if err != nil {
 			return err
 		}
+		plan.summary.Actions = plan.actions(options)
 	}
 	if plan.stop {
 		if err := changeService(ctx, t, spec.UnitName(), ServiceStop, options.Force); err != nil {
 			return err
 		}
-		unit.ActiveState, busy = "inactive", false
+		plan.probe.Unit.ActiveState, plan.probe.Busy = "inactive", false
 	}
 	if plan.unregister {
-		if err := runnerConfig(ctx, t, spec, secret, provider.Secrets(), "remove", "--unattended"); err != nil {
+		removeSpec := spec
+		if oldURL, parseErr := url.Parse(strings.TrimSpace(plan.removeToken.targetURL)); parseErr == nil &&
+			oldURL.Host != "" && !strings.EqualFold(oldURL.Host, spec.PlatformHost) && m.Config != nil {
+			removeSpec.Env, removeSpec.UnsetEnv = m.Config.ResolveOrphanEnv(spec.Host, plan.removeToken.targetURL)
+		}
+		if err := runnerConfig(ctx, t, removeSpec, secret, provider.Secrets(), "remove", "--unattended"); err != nil {
 			return fmt.Errorf("unregister runner: %w", err)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		secret, err = provider.Get(registration, plan.registerToken.targetURL, plan.registerToken.uiURL, distinct)
 		if err != nil {
@@ -358,11 +405,11 @@ func (m *Manager) executeApply(ctx context.Context, t transport.Transport, plan 
 		if err != nil {
 			return err
 		}
-		if err := rootCommand(ctx, t, "chgrp", "--no-dereference", "--", plan.group, path.Join(spec.RunnerDir, "runsvc.sh")); err != nil {
+		if err := execRoot(ctx, t, chgrpRunnerFileScript, spec.RunnerDir, plan.group, "runsvc.sh"); err != nil {
 			return err
 		}
 	}
-	return m.convergeUnit(ctx, t, spec, unit, plan.unit, busy, options.IdleOptions)
+	return m.convergeUnit(ctx, t, plan, options.IdleOptions)
 }
 
 func registrationArgs(spec config.RunnerSpec, replace bool) []string {
@@ -386,13 +433,15 @@ func registrationArgs(spec config.RunnerSpec, replace bool) []string {
 }
 
 const runnerConfigScript = `set -eu
-IFS= read -r RUNNER_TOKEN
-exec ./config.sh "$@" --token "$RUNNER_TOKEN"
+unset -v _rp_tok
+IFS= read -r _rp_tok
+exec ./config.sh "$@" --token "$_rp_tok"
 `
 
 func runnerConfig(ctx context.Context, t transport.Transport, spec config.RunnerSpec, secret string, redact []string, args ...string) error {
 	_, err := t.Exec(ctx, transport.ExecRequest{
 		Script: runnerConfigScript, Args: args, AsUser: spec.User, Cwd: spec.RunnerDir,
+		Env: spec.Env, UnsetEnv: spec.UnsetEnv,
 		Stdin: strings.NewReader(secret + "\n"), Redact: redact,
 	})
 	return err
@@ -401,6 +450,7 @@ func runnerConfig(ctx context.Context, t transport.Transport, spec config.Runner
 const extractRunnerScript = `set -eu
 exec tar --extract --gzip --file "$1" --no-same-owner --anchored \
 	--no-wildcards --exclude=.runner --exclude=./.runner \
+	--exclude=.env --exclude=./.env --exclude=.path --exclude=./.path \
 	--exclude=.runpiper-meta.json --exclude=./.runpiper-meta.json \
 	--exclude=_work --exclude=./_work --exclude="$2" --exclude="./$2" \
 	--wildcards --exclude='.credentials*' --exclude='./.credentials*'
@@ -436,10 +486,37 @@ mv -fT -- "$part" runsvc.sh
 const writeFileScript = `set -eu
 part=$(mktemp -- "${1%/*}/.${1##*/}.part.XXXXXXXX")
 trap 'rm -f -- "$part"' EXIT
+trap 'exit 1' HUP INT TERM
 cat > "$part"
 chmod 0644 -- "$part"
 mv -fT -- "$part" "$1"
 `
+
+const writeRunnerFileScript = `set -eu
+if [ -d "$1" ] && [ ! -L "$1" ]; then
+	printf 'runner file is a directory: %s\n' "$1" >&2
+	exit 1
+fi
+` + writeFileScript
+
+const chgrpRunnerFileScript = `set -eu
+if ! [ -d "$1" ] || [ -L "$1" ] || [ "$(realpath -e -- "$1")" != "$1" ]; then
+	printf 'runner directory must exist and have no symlink components: %s\n' "$1" >&2
+	exit 1
+fi
+exec chgrp --no-dereference -- "$2" "$1/$3"
+`
+
+func writeRunnerFile(ctx context.Context, t transport.Transport, spec config.RunnerSpec, group, name, content string) error {
+	_, err := t.Exec(ctx, transport.ExecRequest{
+		Script: writeRunnerFileScript, Args: []string{path.Join(spec.RunnerDir, name)},
+		AsUser: spec.User, Stdin: strings.NewReader(content),
+	})
+	if err != nil {
+		return err
+	}
+	return execRoot(ctx, t, chgrpRunnerFileScript, spec.RunnerDir, group, name)
+}
 
 const restoreUnitContextScript = `set -eu
 if command -v getenforce >/dev/null && command -v restorecon >/dev/null && [ "$(getenforce)" = Enforcing ]; then
@@ -464,9 +541,10 @@ func needsUnitRestart(unit UnitState, content string) bool {
 	return unit.Content != content || unit.NeedDaemonReload == "yes" || unit.PendingRestart
 }
 
-func (m *Manager) convergeUnit(ctx context.Context, t transport.Transport, spec config.RunnerSpec, unit UnitState, content string, busy bool, options IdleOptions) error {
+func (m *Manager) convergeUnit(ctx context.Context, t transport.Transport, plan *applyPlan, options IdleOptions) error {
+	spec, unit, busy := plan.spec, plan.probe.Unit, plan.probe.Busy
 	name := spec.UnitName()
-	if unit.Exists && !needsUnitRestart(unit, content) {
+	if unit.Exists && !plan.needsRuntimeRestart() {
 		if unit.UnitFileState != "enabled" {
 			if err := rootCommand(ctx, t, "systemctl", "enable", "--", name); err != nil {
 				return err
@@ -478,19 +556,38 @@ func (m *Manager) convergeUnit(ctx context.Context, t transport.Transport, spec 
 		return nil
 	}
 
-	if unit.Exists && busy && !options.WaitIdle && !options.Force {
-		_, _ = fmt.Fprintf(m.stderr(), "warning: %s/%s is busy; skipping unit update\n", t.HostName(), spec.InstanceID)
-		return nil
-	}
-	if err := m.ensureIdle(ctx, t, name, busy, options); err != nil {
-		return err
+	if unit.Exists {
+		if !plan.stop && !busy && !options.Force && (plan.syncDotEnv || plan.syncDotPath) {
+			var err error
+			busy, err = probeBusy(ctx, t, name)
+			if err != nil {
+				return err
+			}
+		}
+		if busy && !plan.stop && !options.WaitIdle && !options.Force {
+			plan.summary.Actions[len(plan.summary.Actions)-1] = "warning: runner is busy; skipping unit update"
+			return nil
+		}
+		if err := m.ensureIdle(ctx, t, name, busy, options); err != nil {
+			return err
+		}
 	}
 	marker := systemd.PendingMarkerPath(spec.InstanceID)
 	if err := execRoot(ctx, t, markPendingScript, marker); err != nil {
 		return err
 	}
-	if unit.Content != content || !unit.Exists {
-		if err := writeFile(ctx, t, spec.UnitPath(), content, ""); err != nil {
+	if plan.syncDotEnv {
+		if err := writeRunnerFile(ctx, t, spec, plan.group, ".env", ""); err != nil {
+			return err
+		}
+	}
+	if plan.syncDotPath {
+		if err := writeRunnerFile(ctx, t, spec, plan.group, ".path", spec.Path+"\n"); err != nil {
+			return err
+		}
+	}
+	if unit.Content != plan.unit || !unit.Exists {
+		if err := writeFile(ctx, t, spec.UnitPath(), plan.unit, ""); err != nil {
 			return err
 		}
 	}

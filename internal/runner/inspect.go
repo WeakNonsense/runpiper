@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -98,6 +99,14 @@ runner_section() {
 			cmp -s -- "$dir/bin/runsvc.sh" "$dir/runsvc.sh"; then
 			printf 'runsvc=yes\nrunsvc_owner=%s\n' "$(stat -c '%U:%G' -- "$dir/runsvc.sh")"
 		fi
+		for entry in env path; do
+			file="$dir/.$entry"
+			if [ -f "$file" ] && [ ! -L "$file" ]; then
+				printf 'dot%s_regular=yes\ndot%s_mode=%s\ndot%s_owner=%s\n' \
+					"$entry" "$entry" "$(stat -c %a -- "$file")" "$entry" "$(stat -c '%U:%G' -- "$file")"
+				if [ -r "$file" ]; then printf 'dot%s_readable=yes\n' "$entry"; fi
+			fi
+		done
 		if [ -r "$dir/bin/Runner.Listener.deps.json" ]; then
 			version=$(grep -m 1 -E '"Runner\.Listener/[0-9]+\.[0-9]+\.[0-9]+"' "$dir/bin/Runner.Listener.deps.json" |
 				sed -nE 's/.*"Runner\.Listener\/([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p')
@@ -113,6 +122,14 @@ runner_section() {
 	if [ -f "$dir/.runner" ] && [ ! -L "$dir/.runner" ] && [ -r "$dir/.runner" ]; then file_section "$1.runner" "$dir/.runner"; fi
 	if [ -f "$dir/.runpiper-meta.json" ] && [ ! -L "$dir/.runpiper-meta.json" ] && [ -r "$dir/.runpiper-meta.json" ]; then
 		file_section "$1.meta" "$dir/.runpiper-meta.json"
+	fi
+	if [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ]; then
+		for entry in env path; do
+			file="$dir/.$entry"
+			if [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ]; then
+				file_section "$1.dot$entry" "$file"
+			fi
+		done
 	fi
 }
 unit_section() {
@@ -161,6 +178,18 @@ func probeNonce() string {
 	var data [16]byte
 	_, _ = rand.Read(data[:])
 	return hex.EncodeToString(data[:])
+}
+
+func execProbe(ctx context.Context, t transport.Transport, req transport.ExecRequest) (transport.ExecResult, error) {
+	result, err := t.Exec(ctx, req)
+	var execErr *transport.ExecError
+	if errors.As(err, &execErr) {
+		// Probe frames can include private values from a legacy .env.
+		diagnostic := *execErr
+		diagnostic.Stdout = ""
+		err = &diagnostic
+	}
+	return result, err
 }
 
 func parseSections(output, nonce string) (map[string]string, error) {
@@ -213,12 +242,18 @@ func parseUnit(state map[string]string, content string) UnitState {
 func parseInstance(spec config.RunnerSpec, sections map[string]string, tag string) InstanceProbe {
 	state := properties(sections[tag+".state"])
 	unit := properties(sections[tag+".unit"])
+	dotEnv, hasDotEnv := sections[tag+".dotenv"]
+	dotPath, hasDotPath := sections[tag+".dotpath"]
 	p := InstanceProbe{
 		Spec: spec, DirExists: state["directory"] == "yes", DirReadable: state["readable"] == "yes",
 		RunnerExists: state[".runner"] == "yes", CredentialsExist: state[".credentials"] == "yes",
 		MetaExists: state[MetaFilename] == "yes", ListenerExists: state["bin/Runner.Listener"] == "yes",
 		runnerUnreadable: state["runner_readable"] == "no", metaUnreadable: state["meta_readable"] == "no",
 		RunSvcSynced: state["runsvc"] == "yes", runSvcOwner: state["runsvc_owner"], InstalledVersion: state["version"], WorkSize: state["size"],
+		DotEnvOK:      hasDotEnv && state["dotenv_regular"] == "yes" && state["dotenv_readable"] == "yes",
+		DotEnvContent: dotEnv, DotEnvMode: state["dotenv_mode"], DotEnvOwner: state["dotenv_owner"],
+		DotPathOK:      hasDotPath && state["dotpath_regular"] == "yes" && state["dotpath_readable"] == "yes",
+		DotPathContent: dotPath, DotPathMode: state["dotpath_mode"], DotPathOwner: state["dotpath_owner"],
 		Unit: parseUnit(unit, sections[tag+".content"]), Busy: unit["busy"] == "yes",
 	}
 	if p.RunnerExists && !p.runnerUnreadable {
@@ -301,7 +336,7 @@ func inspectHost(ctx context.Context, t transport.Transport, host config.HostSpe
 	for _, spec := range host.Instances {
 		args = append(args, spec.InstanceID, spec.RunnerDir, spec.WorkFolder)
 	}
-	res, err := t.Exec(ctx, transport.ExecRequest{
+	res, err := execProbe(ctx, t, transport.ExecRequest{
 		Script: probeScript, Args: args, AsRoot: options.RequirePrivilege || p.Capabilities.CanSudo,
 	})
 	if err != nil {

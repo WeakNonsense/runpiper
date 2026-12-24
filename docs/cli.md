@@ -34,7 +34,7 @@ runpiper status [--only <id|group>]...
 
 ### `runpiper apply`
 
-Idempotently converges runner binaries, registrations, metadata (`.runpiper-meta.json`), `runsvc.sh`, and systemd units.
+Idempotently converges runner binaries, registrations, metadata (`.runpiper-meta.json`), `runsvc.sh`, an empty `.env`, the configured `.path`, and systemd units.
 
 ```bash
 runpiper apply [flags]
@@ -56,6 +56,8 @@ runpiper apply [flags]
 
 For non-interactive `apply` / `remove`, you can also pass a single token via the `RUNNER_TOKEN` environment variable (`--token-stdin` takes precedence over `RUNNER_TOKEN`; both require that the operation needs only 1 distinct token).
 
+Environment and path changes converge on normal `apply` without registration tokens. The first apply after upgrading may restart existing services once to empty `.env` or to set `.path` when `path` is configured. Busy runners skip these changes by default. Use `--wait-idle` to apply them after jobs finish or `--force` to proceed immediately. See [runner environment configuration](configuration.md#runner-environment-proxy--path).
+
 ### `runpiper remove <instance_id>`
 
 Stops and deletes the managed systemd unit, unregisters the runner, and optionally deletes its directory.
@@ -65,7 +67,7 @@ runpiper remove <instance_id> [--wait-idle] [--wait-timeout 30m] [--force] [--lo
 ```
 
 - If `<instance_id>` exists on multiple hosts, pass `--host` to disambiguate.
-- **Orphan removal**: if you already removed the instance from `config/config.yaml`, `runpiper remove <instance_id> --host <host>` discovers `runner_dir` and `user` from the `# Managed by runpiper` header in `/etc/systemd/system/runpiper-<instance_id>.service`.
+- **Orphan removal**: if you already removed the instance from `config/config.yaml`, `runpiper remove <instance_id> --host <host>` discovers `runner_dir` and `user` from the `# Managed by runpiper` header in `/etc/systemd/system/runpiper-<instance_id>.service`. The recorded GitHub URL selects the platform environment when it matches a single platform host.
 - `--local-only` skips `config.sh remove` and clears local credential files (`.runner`, `.credentials`, `.credentials_rsaparams`, `.runpiper-meta.json`).
 - `--purge-dir` deletes `runner_dir` after validating safety and non-overlap with other instances and `cache_dir`.
 

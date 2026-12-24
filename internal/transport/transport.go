@@ -19,15 +19,16 @@ import (
 )
 
 type ExecRequest struct {
-	Command []string
-	Script  string
-	Args    []string
-	Cwd     string
-	Env     map[string]string
-	Stdin   io.Reader
-	AsRoot  bool
-	AsUser  string
-	Redact  []string
+	Command  []string
+	Script   string
+	Args     []string
+	Cwd      string
+	Env      map[string]string
+	UnsetEnv []string
+	Stdin    io.Reader
+	AsRoot   bool
+	AsUser   string
+	Redact   []string
 }
 
 type ExecResult struct {
@@ -169,6 +170,11 @@ func validateRequest(req ExecRequest) error {
 			return errors.New("invalid environment variable name")
 		}
 	}
+	for _, key := range req.UnsetEnv {
+		if !envKeyPattern.MatchString(key) {
+			return errors.New("invalid environment variable name to unset")
+		}
+	}
 	return nil
 }
 
@@ -179,7 +185,7 @@ func buildCommand(req ExecRequest, caps HostCapabilities) []string {
 	}
 
 	switchUser := req.AsUser != "" && req.AsUser != caps.RemoteUser
-	if req.AsUser != "" || req.Cwd != "" || len(req.Env) != 0 {
+	if req.AsUser != "" || req.Cwd != "" || len(req.Env) != 0 || len(req.UnsetEnv) != 0 {
 		script := targetShell(req)
 		switch {
 		case switchUser && caps.HasRunuser:
@@ -215,6 +221,11 @@ export HOME USER=%s LOGNAME=%s
 		fmt.Fprintf(&script, "CDPATH= cd -- %s || exit $?\n", ShellQuote(req.Cwd))
 	} else if req.AsUser != "" {
 		script.WriteString("CDPATH= cd -- \"$HOME\" 2>/dev/null || CDPATH= cd / || exit $?\n")
+	}
+	unset := slices.Clone(req.UnsetEnv)
+	slices.Sort(unset)
+	for _, key := range slices.Compact(unset) {
+		fmt.Fprintf(&script, "unset -v %s\n", key)
 	}
 	for _, key := range slices.Sorted(maps.Keys(req.Env)) {
 		fmt.Fprintf(&script, "export %s=%s\n", key, ShellQuote(req.Env[key]))

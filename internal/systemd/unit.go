@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -17,6 +18,8 @@ const (
 	ManagedHeader = "# Managed by runpiper"
 	PendingDir    = "/run/runpiper"
 )
+
+var envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 type UnitMetadata struct {
 	InstanceID string
@@ -99,11 +102,22 @@ RestartSec=10s
 	}
 	escape := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "%", "%%")
 	for _, key := range slices.Sorted(maps.Keys(spec.Env)) {
+		if !envKeyPattern.MatchString(key) || key == "PATH" {
+			return "", fmt.Errorf("invalid environment variable name: %q", key)
+		}
 		value := spec.Env[key]
-		if strings.ContainsAny(key+value, "\x00\r\n") {
+		if strings.ContainsAny(value, "\x00\r\n") {
 			return "", fmt.Errorf("invalid character in unit environment")
 		}
 		fmt.Fprintf(&unit, "Environment=\"%s\"\n", escape.Replace(key+"="+value))
+	}
+	unset := slices.Clone(spec.UnsetEnv)
+	slices.Sort(unset)
+	for _, key := range slices.Compact(unset) {
+		if !envKeyPattern.MatchString(key) || key == "PATH" {
+			return "", fmt.Errorf("invalid environment variable name to unset: %q", key)
+		}
+		fmt.Fprintf(&unit, "UnsetEnvironment=%s\n", key)
 	}
 	unit.WriteString("\n[Install]\nWantedBy=multi-user.target\n")
 	return unit.String(), nil

@@ -20,11 +20,12 @@ Settings merge in 4 layers (later overrides earlier):
 
 1. `defaults`
 2. `platforms.<name>` (`version`, `download_url`, `sha256`, `env`)
-3. `hosts.<name>` (`base_dir`, `cache_dir`, `user`, `group`, `arch`, `work_folder`, `env`, `systemd`)
-4. `hosts.<name>.runners[i]` (all runner settings plus `env` and `systemd` overrides)
+3. `hosts.<name>` (`base_dir`, `cache_dir`, `user`, `group`, `arch`, `work_folder`, `env`, `path`, `systemd`)
+4. `hosts.<name>.runners[i]` (all runner settings plus `env`, `path`, and `systemd` overrides)
 
 Special merge rules:
-- `env`: shallow key merge across all 4 layers.
+- `env`: later layers set or unset individual keys. YAML `null` or a bare `KEY:` unsets the variable. A later string sets it again, including `KEY: ""` for an empty value.
+- `path`: inherits across `defaults` → `host` → `runner`. Both omission and `path: null` inherit. Use `path: ""` to clear an inherited value and leave the runner's `.path` unmanaged.
 - `systemd`: field-level override across `defaults` -> `host` -> `runner`.
 - `cache_dir`: defaults to `<effective base_dir>/.cache` when omitted.
 - `group`: if omitted, resolves to the runner user's primary group (`id -gn <user>`) on the target host.
@@ -48,7 +49,8 @@ Fields marked `—` have no built-in default and must be set via `defaults`, `ho
 | `replace` | `false` | Pass `--replace` to `config.sh` on registration |
 | `ephemeral` | `false` | Pass `--ephemeral` to `config.sh` |
 | `disable_update` | `false` | Pass `--disableupdate` to `config.sh` |
-| `env` | `{}` | Non-secret environment variables rendered into the unit file |
+| `env` | `{}` | Non-secret variables for runner setup and runtime. Proxy and CA settings also apply to downloads. |
+| `path` | `""` | Runtime `PATH` written to the runner's `.path` when non-empty |
 | `systemd` | `{}` | See `systemd` directives below |
 
 ### `systemd` Directives
@@ -75,7 +77,7 @@ Fields marked `—` have no built-in default and must be set via `defaults`, `ho
 
 ### `hosts.<name>`
 
-Also accepts per-host overrides for `base_dir`, `cache_dir`, `user`, `group`, `arch`, `work_folder`, `env`, and `systemd`.
+Also accepts per-host overrides for `base_dir`, `cache_dir`, `user`, `group`, `arch`, `work_folder`, `env`, `path`, and `systemd`.
 
 | Field | Required | Notes |
 | --- | --- | --- |
@@ -88,7 +90,7 @@ Also accepts per-host overrides for `base_dir`, `cache_dir`, `user`, `group`, `a
 
 ### `hosts.<name>.runners[i]`
 
-Also accepts per-runner overrides for `base_dir`, `cache_dir`, `user`, `group`, `arch`, `work_folder`, `runner_group`, `version`, `download_url`, `sha256`, `replace`, `ephemeral`, `disable_update`, `env`, and `systemd`.
+Also accepts per-runner overrides for `base_dir`, `cache_dir`, `user`, `group`, `arch`, `work_folder`, `runner_group`, `version`, `download_url`, `sha256`, `replace`, `ephemeral`, `disable_update`, `env`, `path`, and `systemd`.
 
 | Field | Required | Notes |
 | --- | --- | --- |
@@ -102,6 +104,19 @@ Also accepts per-runner overrides for `base_dir`, `cache_dir`, `user`, `group`, 
 | `name_prefix` | No | Replica mode only; defaults to `id` |
 | `name` | No | Single-instance mode only; defaults to `id` |
 | `dir` | No | Single-instance mode only; defaults to `<base_dir>/<instance_id>` |
+
+## Runner Environment, Proxy & PATH
+
+- **Registration and removal** apply the resolved `env` as the runner user before invoking `config.sh`. Orphan removal uses the current defaults and host settings, with the platform layer in between when the recorded GitHub URL matches exactly one configured platform host.
+- **Target-host downloads** apply only `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`, their uppercase equivalents, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and `CURL_CA_BUNDLE`. Set or unset both cases for consistent behavior across clients, including `no_proxy` and `NO_PROXY` for bypass lists. curl only recognizes lowercase `http_proxy`. [curl proxy variables](https://everything.curl.dev/usingcurl/proxies/env.html)
+- **Release metadata lookups** run in the process that invokes `runpiper` and use that process's proxy and trust configuration. YAML `env` controls the target host.
+- **Runtime** passes values through systemd `Environment=`. The optional `systemd.environment_file` takes precedence for duplicate keys. Explicit unsets become `UnsetEnvironment=` and also remove values supplied by the environment file. [systemd.exec](https://www.freedesktop.org/software/systemd/man/systemd.exec.html)
+
+Use `path` to configure runtime `PATH` on Linux. `env.PATH` is invalid, including with a `null` value. A non-empty `path` is written as one line in `.path`, which the runner service reads at startup. With an empty resolved `path`, `apply` leaves the runner-generated `.path` in place.
+
+`apply` manages `.env` as an empty regular file so stale entries cannot override the service environment. Put settings such as `LANG` in `defaults.env` if runners need them. Both managed files use mode `0644` and the runner's resolved user and group.
+
+For private TLS roots, use trusted, root-owned CA paths on the target host with `SSL_CERT_FILE`, `SSL_CERT_DIR`, or `CURL_CA_BUNDLE` as appropriate. Set `NODE_EXTRA_CA_CERTS` for Node processes that need the CA bundle during runner setup or service execution.
 
 ## Replica Expansion
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -53,9 +54,10 @@ func asJSON(t *testing.T, v any) string {
 
 func configuredFrames(t *testing.T, spec config.RunnerSpec, extra string) map[string]string {
 	t.Helper()
-	return map[string]string{
+	frames := map[string]string{
 		"i.0.state": "directory=yes\nreadable=yes\n.runner=yes\n.credentials=yes\n" +
-			MetaFilename + "=yes\nbin/Runner.Listener=yes\nrunsvc=yes\nrunsvc_owner=bot:bot\nversion=2.338.2\n",
+			MetaFilename + "=yes\nbin/Runner.Listener=yes\nrunsvc=yes\nrunsvc_owner=bot:bot\nversion=2.338.2\n" +
+			"dotenv_regular=yes\ndotenv_readable=yes\ndotenv_mode=644\ndotenv_owner=" + spec.User + ":bot\n",
 		"i.0.runner": "\xef\xbb\xbf" + asJSON(t, DotRunner{
 			GitHubURL: " HTTPS://GITHUB.COM/" + spec.Target + "/ ", AgentName: spec.RunnerName,
 			PoolName: spec.RunnerGroup, WorkFolder: spec.WorkFolder,
@@ -63,7 +65,13 @@ func configuredFrames(t *testing.T, spec config.RunnerSpec, extra string) map[st
 		"i.0.meta":    "\xef\xbb\xbf" + asJSON(t, BuildDeployMeta(spec)),
 		"i.0.unit":    "exists=yes\nActiveState=active\nSubState=running\nUnitFileState=enabled\nMainPID=123\nControlGroup=/system.slice/" + spec.UnitName() + "\n" + extra,
 		"i.0.content": testUnit(t, spec),
+		"i.0.dotenv":  "",
 	}
+	if spec.Path != "" {
+		frames["i.0.state"] += "dotpath_regular=yes\ndotpath_readable=yes\ndotpath_mode=644\ndotpath_owner=" + spec.User + ":bot\n"
+		frames["i.0.dotpath"] = spec.Path + "\n"
+	}
+	return frames
 }
 
 func probeReply(nonce string, sections map[string]string) transport.ExecResult {
@@ -141,8 +149,10 @@ func execTrace(f *transport.FakeTransport) []string {
 			actions = append(actions, "prepare runner directory")
 		case extractRunnerScript:
 			actions = append(actions, "extract")
-		case writeFileScript:
+		case writeFileScript, writeRunnerFileScript:
 			actions = append(actions, "write "+filepath.Base(req.Args[0]))
+		case chgrpRunnerFileScript:
+			actions = append(actions, "chgrp "+req.Args[1]+" "+filepath.Join(req.Args[0], req.Args[2]))
 		case syncRunSvcScript:
 			actions = append(actions, "sync runsvc")
 		case markPendingScript:
@@ -381,7 +391,10 @@ func TestApplyDryRunFreshAndIdempotent(t *testing.T) {
 		}
 	})
 	t.Run("fresh install", func(t *testing.T) {
+		spec := spec
 		spec.Scope, spec.Target, spec.RunnerGroup = "repo", "Example/project", ""
+		spec.Path = "/opt/toolchain/bin:/usr/bin"
+		spec.Env, spec.UnsetEnv = map[string]string{"https_proxy": "http://proxy.example:3128", "FLAG": ""}, []string{"ALL_PROXY"}
 		m, fake, _, _ := fixtureSingle(t, spec, map[string]string{"i.0.state": "", "i.0.unit": ""})
 		m.TokenOptions.Stdin = strings.NewReader("register-secret\n")
 		base := fake.ExecFunc
@@ -392,8 +405,15 @@ func TestApplyDryRunFreshAndIdempotent(t *testing.T) {
 			case runnerConfigScript:
 				checkSecret(t, req, "register-secret")
 				_, allowsRoot := req.Env["RUNNER_ALLOW_RUNASROOT"]
-				if slices.Contains(req.Args, "--runnergroup") || req.AsUser != spec.User || req.Cwd != spec.RunnerDir || allowsRoot {
+				if slices.Contains(req.Args, "--runnergroup") || req.AsUser != spec.User || req.Cwd != spec.RunnerDir || allowsRoot ||
+					!maps.Equal(req.Env, spec.Env) || !slices.Equal(req.UnsetEnv, spec.UnsetEnv) {
 					t.Fatalf("registration request: %+v", req)
+				}
+			case writeRunnerFileScript:
+				body, err := io.ReadAll(req.Stdin)
+				want := map[string]string{".env": "", ".path": spec.Path + "\n"}
+				if content, ok := want[filepath.Base(req.Args[0])]; !ok || string(body) != content || err != nil || req.AsRoot || req.AsUser != spec.User {
+					t.Fatalf("runner file request: %+v, content=%q, err=%v", req, body, err)
 				}
 			case writeFileScript:
 				if strings.HasSuffix(req.Args[0], MetaFilename) {
@@ -411,7 +431,8 @@ func TestApplyDryRunFreshAndIdempotent(t *testing.T) {
 			t.Fatal(err)
 		}
 		expectTrace(t, fake, "check cache", "prepare runner directory", "extract", "register", "write "+MetaFilename, "sync runsvc",
-			"chgrp --no-dereference -- bot /mnt/runner/alpha/runsvc.sh", "mark pending", "write "+spec.UnitName(), "restorecon",
+			"chgrp bot /mnt/runner/alpha/runsvc.sh", "mark pending", "write .env", "chgrp bot /mnt/runner/alpha/.env",
+			"write .path", "chgrp bot /mnt/runner/alpha/.path", "write "+spec.UnitName(), "restorecon",
 			"systemctl daemon-reload", "systemctl enable --now -- "+spec.UnitName(), "rm -f -- "+systemd.PendingMarkerPath(spec.InstanceID))
 	})
 	t.Run("idempotent and auto updates", func(t *testing.T) {
@@ -505,7 +526,7 @@ func TestApplyReconfigureOrderAndFailure(t *testing.T) {
 			fake.ExecFunc = func(ctx context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
 				switch req.Script {
 				case guardedServiceScript:
-					order = append(order, "stop")
+					order = append(order, req.Args[1])
 				case runnerConfigScript:
 					if req.Args[0] == "remove" {
 						checkSecret(t, req, "removal-secret")
@@ -532,12 +553,12 @@ func TestApplyReconfigureOrderAndFailure(t *testing.T) {
 			var want []string
 			switch scenario {
 			case "dual token":
-				want = []string{"prompt removal-secret", "stop", "unregister", "prompt registration-secret", "extract", "register"}
+				want = []string{"prompt removal-secret", "stop", "unregister", "prompt registration-secret", "extract", "register", "restart"}
 				if !strings.Contains(out.String(), "https://ghe.example.com/previous/org/settings/actions/runners") {
 					t.Fatalf("missing old removal URL: %s", out)
 				}
 			case "broken":
-				want = []string{"prompt registration-secret", "stop", "clear", "extract", "register"}
+				want = []string{"prompt registration-secret", "stop", "clear", "extract", "register", "restart"}
 			case "remove failure":
 				want = []string{"prompt removal-secret", "stop", "unregister"}
 			}
@@ -590,6 +611,7 @@ func TestApplyWaitIdleAndFinalCheck(t *testing.T) {
 
 func TestApplyCreateUsers(t *testing.T) {
 	spec := testSpec()
+	spec.Path = "/usr/bin:/bin"
 	for _, create := range []bool{false, true} {
 		frames := configuredFrames(t, spec, "")
 		m, fake, _, _ := fixtureSingle(t, spec, frames)
@@ -599,17 +621,31 @@ func TestApplyCreateUsers(t *testing.T) {
 			if req.Script == resolveUserScript && !created {
 				return transport.ExecResult{Stdout: "missing\n"}, nil
 			}
+			if req.Script == resolveUserScript {
+				return transport.ExecResult{Stdout: "group=actual-group\n"}, nil
+			}
 			if req.Script == createUserScript {
 				if !req.AsRoot || !slices.Equal(req.Args, []string{spec.User}) {
 					t.Fatalf("unexpected user creation request: %+v", req)
 				}
 				created = true
 			}
+			if req.Script == checkWorkerScript {
+				return transport.ExecResult{Stdout: "idle\n"}, nil
+			}
 			return base(ctx, req)
 		}
 		_, err := m.Apply(t.Context(), ApplyOptions{CreateUsers: create})
 		if (err == nil) != create || created != create {
 			t.Fatalf("create users=%t: created=%t, err=%v", create, created, err)
+		}
+		if create {
+			trace := execTrace(fake)
+			for _, file := range []string{"runsvc.sh", ".env", ".path"} {
+				if !slices.Contains(trace, "chgrp actual-group "+spec.RunnerDir+"/"+file) {
+					t.Errorf("runner file %s did not receive the resolved group: %q", file, trace)
+				}
+			}
 		}
 	}
 }
@@ -847,11 +883,23 @@ func TestCustomDownloadAndPinnedFallback(t *testing.T) {
 	spec := testSpec()
 	spec.Arch = "x64"
 	spec.DownloadURL = "https://example.test/{arch}/{version}"
+	allowed := []string{"http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE"}
+	allowedValues := make(map[string]string, len(allowed))
+	for _, key := range allowed {
+		allowedValues[key] = "value for " + key
+	}
+	allowedValues["NO_PROXY"] = ""
+	spec.Env = maps.Clone(allowedValues)
+	spec.Env["NODE_EXTRA_CA_CERTS"], spec.Env["LD_PRELOAD"] = "/example/ca.pem", "blocked"
+	spec.UnsetEnv = append(slices.Clone(allowed), "PATH", "RUNNER_DOWNLOAD_TOKEN", "NODE_EXTRA_CA_CERTS")
 	t.Setenv("RUNNER_DOWNLOAD_TOKEN", "download-secret")
 	var downloads []transport.ExecRequest
 	f := &transport.FakeTransport{ExecFunc: func(_ context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
 		if req.Script == checksumScript+downloadScript {
 			downloads = append(downloads, req)
+		} else if len(req.Env) != 0 || len(req.UnsetEnv) != 0 {
+			t.Error("the cache check received the download environment")
 		}
 		return transport.ExecResult{}, nil
 	}}
@@ -862,7 +910,8 @@ func TestCustomDownloadAndPinnedFallback(t *testing.T) {
 	auth, err := io.ReadAll(request.Stdin)
 	if err != nil || !request.AsRoot || string(auth) != "header = \"Authorization: Bearer download-secret\"\n" ||
 		!slices.Equal(request.Redact, []string{"download-secret"}) ||
-		!slices.Equal(request.Args[1:], []string{"", "https://example.test/x64/2.338.2", "auth"}) {
+		!slices.Equal(request.Args[1:], []string{"", "https://example.test/x64/2.338.2", "auth"}) ||
+		!maps.Equal(request.Env, allowedValues) || !slices.Equal(request.UnsetEnv, allowed) {
 		t.Fatal("custom download request did not expand the URL or protect its token")
 	}
 	if !strings.Contains(warnings.String(), "no configured SHA256") {

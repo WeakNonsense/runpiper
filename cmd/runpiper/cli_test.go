@@ -20,7 +20,13 @@ import (
 )
 
 const cliFixture = `
-defaults: {base_dir: /srv/actions, user: bot, arch: auto, work_folder: _work}
+defaults:
+  base_dir: /srv/actions
+  user: bot
+  arch: auto
+  work_folder: _work
+  path: /usr/bin:/bin
+  env: {https_proxy: "http://proxy.example:3128", HTTPS_PROXY: null}
 platforms:
   public: {host: https://github.com/, version: v2.339.1}
 hosts:
@@ -257,11 +263,16 @@ func configuredCLIFrames(t *testing.T, filename, workFolder, active string) map[
 		t.Fatal(err)
 	}
 	return map[string]string{
-		"i.0.state":   "directory=yes\nreadable=yes\n.runner=yes\n.credentials=yes\n.runpiper-meta.json=yes\nbin/Runner.Listener=yes\nversion=2.338.2\nsize=24M",
+		"i.0.state": "directory=yes\nreadable=yes\n.runner=yes\n.credentials=yes\n.runpiper-meta.json=yes\nbin/Runner.Listener=yes\n" +
+			"runsvc=yes\nrunsvc_owner=bot:bot\nversion=2.338.2\nsize=24M\n" +
+			"dotenv_regular=yes\ndotenv_readable=yes\ndotenv_mode=644\ndotenv_owner=bot:bot\n" +
+			"dotpath_regular=yes\ndotpath_readable=yes\ndotpath_mode=644\ndotpath_owner=bot:bot\n",
 		"i.0.unit":    "exists=yes\nUnitFileState=enabled\nActiveState=" + active,
 		"i.0.runner":  fmt.Sprintf(`{"gitHubUrl":%q,"agentName":%q,"workFolder":%q}`, spec.TargetURL(), spec.RunnerName, workFolder),
 		"i.0.meta":    string(meta),
 		"i.0.content": unit,
+		"i.0.dotenv":  "",
+		"i.0.dotpath": spec.Path + "\n",
 	}
 }
 
@@ -348,7 +359,7 @@ func TestApply(t *testing.T) {
 	requireCLIResult(t, out, stderr, code, 0, "alpha/single: create user bot", "alpha/single: stop runpiper-single.service",
 		"request removal token at https://github.com/Team/Repo/settings/actions/runners",
 		"request registration token at https://github.com/Team/Repo/settings/actions/runners/new?arch=x64&os=linux",
-		"verify cache or acquire runner release 2.339.1 (x64)")
+		"verify cache or acquire runner release 2.339.1 (x64)", "mark pending, sync .env, sync .path")
 	if calls := alpha.Calls(); len(calls) != 4 || !calls[0].RequirePrivilege || calls[1].Request.Args[1] != "false" {
 		t.Fatal("apply dry-run should probe with privilege, skip work size, and resolve the user")
 	}
@@ -361,8 +372,9 @@ func TestApply(t *testing.T) {
 			return transport.ExecResult{Stdout: "group=bot\n"}, nil
 		case strings.Contains(req.Script, "exec ./config.sh"):
 			secret, err := io.ReadAll(req.Stdin)
-			if err != nil || string(secret) != "cli-test-token\n" || !slices.Contains(req.Args, "--replace") {
-				t.Error("apply did not forward stdin and --replace to registration")
+			if err != nil || string(secret) != "cli-test-token\n" || !slices.Contains(req.Args, "--replace") ||
+				req.Env["https_proxy"] != "http://proxy.example:3128" || !slices.Equal(req.UnsetEnv, []string{"HTTPS_PROXY"}) {
+				t.Error("apply did not forward stdin, --replace and the resolved environment to registration")
 			}
 			registered = true
 		}
@@ -417,8 +429,9 @@ func TestRemove(t *testing.T) {
 	alpha = fakeHost("alpha", frames, func(req transport.ExecRequest) (transport.ExecResult, error) {
 		if strings.Contains(req.Script, "exec ./config.sh") {
 			secret, err := io.ReadAll(req.Stdin)
-			if err != nil || string(secret) != "cli-test-token\n" || !slices.Equal(req.Args, []string{"remove", "--unattended"}) {
-				t.Error("remove did not forward stdin to runner unregistration")
+			if err != nil || string(secret) != "cli-test-token\n" || !slices.Equal(req.Args, []string{"remove", "--unattended"}) ||
+				req.Env["https_proxy"] != "http://proxy.example:3128" || !slices.Equal(req.UnsetEnv, []string{"HTTPS_PROXY"}) {
+				t.Error("remove did not forward stdin, arguments and the resolved environment to unregistration")
 			}
 			removed = true
 		}

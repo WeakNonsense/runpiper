@@ -1,11 +1,31 @@
 package systemd
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/WeakNonsense/runpiper/internal/config"
 )
+
+func TestRenderUnitUnsetEnv(t *testing.T) {
+	spec := config.RunnerSpec{
+		InstanceID: "env", RunnerDir: "/srv/runners/env", User: "bot",
+		Env: map[string]string{"EMPTY": ""}, UnsetEnv: []string{"Z_LAST", "A_FIRST", "Z_LAST"},
+		Systemd: config.SystemdSpec{EnvironmentFile: "/etc/runpiper/env"},
+	}
+	unit, err := RenderUnit(spec, "bot")
+	want := "EnvironmentFile=/etc/runpiper/env\nEnvironment=\"EMPTY=\"\nUnsetEnvironment=A_FIRST\nUnsetEnvironment=Z_LAST\n\n"
+	if err != nil || !strings.Contains(unit, want) || !slices.Equal(spec.UnsetEnv, []string{"Z_LAST", "A_FIRST", "Z_LAST"}) {
+		t.Fatalf("unit=%q, unset=%q, err=%v", unit, spec.UnsetEnv, err)
+	}
+	for _, key := range []string{"", "invalid-key", "KEY=value", "KEY\nUser=root", "A B"} {
+		spec.UnsetEnv = []string{key}
+		if _, err := RenderUnit(spec, "bot"); err == nil {
+			t.Errorf("accepted invalid unset key %q", key)
+		}
+	}
+}
 
 func TestRenderUnit(t *testing.T) {
 	spec := config.RunnerSpec{

@@ -28,8 +28,8 @@ type rawDefaults struct {
 }
 
 type rawPlatform struct {
-	Host       string            `yaml:"host"`
-	Env        map[string]string `yaml:"env"`
+	Host       string             `yaml:"host"`
+	Env        map[string]*string `yaml:"env"`
 	rawRelease `yaml:",inline"`
 }
 
@@ -61,14 +61,15 @@ type rawRunner struct {
 }
 
 type rawSettings struct {
-	BaseDir    *string           `yaml:"base_dir"`
-	CacheDir   *string           `yaml:"cache_dir"`
-	User       *string           `yaml:"user"`
-	Group      *string           `yaml:"group"`
-	Arch       *string           `yaml:"arch"`
-	WorkFolder *string           `yaml:"work_folder"`
-	Env        map[string]string `yaml:"env"`
-	Systemd    rawSystemd        `yaml:"systemd"`
+	BaseDir    *string            `yaml:"base_dir"`
+	CacheDir   *string            `yaml:"cache_dir"`
+	User       *string            `yaml:"user"`
+	Group      *string            `yaml:"group"`
+	Arch       *string            `yaml:"arch"`
+	WorkFolder *string            `yaml:"work_folder"`
+	Env        map[string]*string `yaml:"env"`
+	Path       *string            `yaml:"path"`
+	Systemd    rawSystemd         `yaml:"systemd"`
 }
 
 type rawRegistration struct {
@@ -115,6 +116,10 @@ type SystemdSpec struct {
 
 type Config struct {
 	Hosts []HostSpec
+
+	defaultEnv map[string]*string
+	platforms  map[string]rawPlatform
+	hostEnv    map[string]map[string]*string
 }
 
 type HostSpec struct {
@@ -126,6 +131,8 @@ type HostSpec struct {
 	Sudo       bool
 	BaseDir    string
 	CacheDir   string
+	Env        map[string]string
+	UnsetEnv   []string
 	Instances  []RunnerSpec
 }
 
@@ -155,6 +162,8 @@ type RunnerSpec struct {
 	DisableUpdate bool
 	Labels        []string
 	Env           map[string]string
+	UnsetEnv      []string
+	Path          string
 	Systemd       SystemdSpec
 }
 
@@ -210,7 +219,10 @@ func (raw *rawConfig) resolve() (*Config, error) {
 		raw.Platforms[key] = platform
 	}
 
-	cfg := &Config{}
+	cfg := &Config{
+		defaultEnv: raw.Defaults.Env, platforms: raw.Platforms,
+		hostEnv: make(map[string]map[string]*string, len(raw.Hosts)),
+	}
 	for _, name := range slices.Sorted(maps.Keys(raw.Hosts)) {
 		entry := raw.Hosts[name]
 		if err := entry.validate(name); err != nil {
@@ -222,6 +234,8 @@ func (raw *rawConfig) resolve() (*Config, error) {
 			SSHOptions: stringValues(entry.SSHOptions), Local: entry.Local, Sudo: valueOr(entry.Sudo, true),
 			BaseDir: valueOr(settings.BaseDir, ""), CacheDir: settings.cacheDir(),
 		}
+		host.Env, host.UnsetEnv = mergeEnv(cfg.defaultEnv, entry.Env)
+		cfg.hostEnv[name] = entry.Env
 		for i, runner := range entry.Runners {
 			if runner == nil {
 				return nil, fmt.Errorf("hosts.%s.runners[%d]: expected a runner entry", name, i)
@@ -272,7 +286,8 @@ func (r rawRunner) expand(host string, defaults rawDefaults, platform rawPlatfor
 		Replace:       valueOr(cmp.Or(r.Replace, defaults.Replace), false),
 		Ephemeral:     valueOr(cmp.Or(r.Ephemeral, defaults.Ephemeral), false),
 		DisableUpdate: valueOr(cmp.Or(r.DisableUpdate, defaults.DisableUpdate), false),
-		Labels:        stringValues(r.Labels), Env: make(map[string]string),
+		Labels:        stringValues(r.Labels),
+		Path:          valueOr(settings.Path, ""),
 		Systemd: SystemdSpec{
 			TimeoutStopSec: settings.Systemd.TimeoutStopSec, MemoryMax: settings.Systemd.MemoryMax,
 			CPUQuota: settings.Systemd.CPUQuota, TasksMax: settings.Systemd.TasksMax,
@@ -292,9 +307,7 @@ func (r rawRunner) expand(host string, defaults rawDefaults, platform rawPlatfor
 		}
 		spec.RunnerGroup = valueOr(cmp.Or(group, defaults.RunnerGroup), "")
 	}
-	for _, env := range []map[string]string{defaults.Env, platform.Env, hostSettings.Env, r.Env} {
-		maps.Copy(spec.Env, env)
-	}
+	spec.Env, spec.UnsetEnv = mergeEnv(defaults.Env, platform.Env, hostSettings.Env, r.Env)
 
 	if r.Replicas == nil {
 		spec.InstanceID = r.ID
@@ -330,6 +343,7 @@ func (s rawSettings) overlay(later rawSettings) rawSettings {
 		Group:      cmp.Or(later.Group, s.Group),
 		Arch:       cmp.Or(later.Arch, s.Arch),
 		WorkFolder: cmp.Or(later.WorkFolder, s.WorkFolder),
+		Path:       cmp.Or(later.Path, s.Path),
 		Systemd: rawSystemd{
 			TimeoutStopSec:  cmp.Or(later.Systemd.TimeoutStopSec, s.Systemd.TimeoutStopSec),
 			MemoryMax:       cmp.Or(later.Systemd.MemoryMax, s.Systemd.MemoryMax),
@@ -340,6 +354,49 @@ func (s rawSettings) overlay(later rawSettings) rawSettings {
 			Nice:            cmp.Or(later.Systemd.Nice, s.Systemd.Nice),
 		},
 	}
+}
+
+func mergeEnv(layers ...map[string]*string) (map[string]string, []string) {
+	env := make(map[string]string)
+	unset := make(map[string]struct{})
+	for _, layer := range layers {
+		for key, value := range layer {
+			if value == nil {
+				delete(env, key)
+				unset[key] = struct{}{}
+			} else {
+				env[key] = *value
+				delete(unset, key)
+			}
+		}
+	}
+	return env, slices.Sorted(maps.Keys(unset))
+}
+
+// ResolveOrphanEnv applies platform settings when the recorded URL identifies
+// exactly one configured platform.
+func (cfg *Config) ResolveOrphanEnv(hostName, targetURL string) (map[string]string, []string) {
+	var platform rawPlatform
+	if target, err := url.Parse(strings.TrimSpace(targetURL)); err == nil && isHTTPScheme(target.Scheme) && target.User == nil {
+		for _, candidate := range cfg.platforms {
+			if strings.EqualFold(candidate.Host, target.Host) {
+				if platform.Host != "" {
+					platform = rawPlatform{}
+					break
+				}
+				platform = candidate
+			}
+		}
+	}
+	if platform.Host != "" {
+		return mergeEnv(cfg.defaultEnv, platform.Env, cfg.hostEnv[hostName])
+	}
+	for _, host := range cfg.Hosts {
+		if host.Name == hostName {
+			return maps.Clone(host.Env), slices.Clone(host.UnsetEnv)
+		}
+	}
+	return mergeEnv(cfg.defaultEnv)
 }
 
 func (s rawSettings) cacheDir() string {

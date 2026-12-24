@@ -81,6 +81,101 @@ func TestStrictYAML(t *testing.T) {
 	}
 }
 
+func TestEnvInheritanceAndOrphanResolution(t *testing.T) {
+	cfg := parseFixture(t, `
+defaults:
+  env: {PROXY: default, LANG: C, DROP: default, EMPTY: "", INHERITED_UNSET: null}
+  base_dir: /srv/runners
+  user: bot
+  arch: auto
+  work_folder: _work
+platforms:
+  private:
+    host: https://github.example:8443/
+    version: latest
+    env: {PROXY: null, LANG: platform, DROP: platform, PLATFORM_ONLY: yes}
+  shared-a: {host: shared.example, version: latest, env: {PROXY: a}}
+  shared-b: {host: SHARED.example, version: latest, env: {PROXY: b}}
+hosts:
+  primary:
+    local: true
+    env:
+      LANG: host
+      DROP:
+      HOST_ONLY: host
+    runners:
+      - id: agent
+        platform: private
+        scope: org
+        target: Example
+        env: {PROXY: runner, LANG: null, RUNNER_ONLY: runner, EMPTY: null}
+`)
+	check := func(env map[string]string, unset []string, wantEnv map[string]string, wantUnset []string) {
+		t.Helper()
+		if !reflect.DeepEqual(env, wantEnv) || !reflect.DeepEqual(unset, wantUnset) {
+			t.Fatalf("env=%q, unset=%q; want env=%q, unset=%q", env, unset, wantEnv, wantUnset)
+		}
+	}
+	host := cfg.Hosts[0]
+	runner := host.Instances[0]
+	check(runner.Env, runner.UnsetEnv, map[string]string{"PROXY": "runner", "HOST_ONLY": "host", "PLATFORM_ONLY": "yes", "RUNNER_ONLY": "runner"},
+		[]string{"DROP", "EMPTY", "INHERITED_UNSET", "LANG"})
+	wantHost := map[string]string{"PROXY": "default", "LANG": "host", "EMPTY": "", "HOST_ONLY": "host"}
+	check(host.Env, host.UnsetEnv, wantHost, []string{"DROP", "INHERITED_UNSET"})
+	env, unset := cfg.ResolveOrphanEnv("primary", " HTTPS://GITHUB.EXAMPLE:8443/org/ ")
+	check(env, unset, map[string]string{"LANG": "host", "EMPTY": "", "HOST_ONLY": "host", "PLATFORM_ONLY": "yes"},
+		[]string{"DROP", "INHERITED_UNSET", "PROXY"})
+	for _, url := range []string{"https://unmatched.example/org", "https://github.example/org", "https://shared.example/org",
+		"https://github.example:8443.unmatched.example/org", "https://admin@github.example:8443/org", "%", ""} {
+		env, unset := cfg.ResolveOrphanEnv("primary", url)
+		check(env, unset, wantHost, []string{"DROP", "INHERITED_UNSET"})
+		env["PROXY"], unset[0] = "changed", "CHANGED"
+	}
+}
+
+func TestPathInheritance(t *testing.T) {
+	for _, tc := range []struct{ name, host, runner, want string }{
+		{"omitted", "", "", "/default/bin:/usr/bin"},
+		{"host override", "\n    path: /host/bin", "", "/host/bin"},
+		{"runner override", "\n    path: /host/bin", ", path: /runner/bin", "/runner/bin"},
+		{"host clears", "\n    path: \"\"", "", ""},
+		{"runner clears", "", ", path: \"\"", ""},
+		{"host null inherits", "\n    path: null", "", "/default/bin:/usr/bin"},
+		{"runner null inherits", "\n    path: /host/bin", ", path: null", "/host/bin"},
+		{"runner null inherits empty", "\n    path: \"\"", ", path: null", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := parseFixture(t, fixture(basicDefaults+", path: /default/bin:/usr/bin", basicPlatform, basicHost+tc.host, basicRunner+tc.runner))
+			if got := cfg.Hosts[0].Instances[0].Path; got != tc.want {
+				t.Errorf("path=%q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEnvAndPathValidation(t *testing.T) {
+	for _, tc := range []struct{ name, field, want string }{
+		{"invalid null key", "env: {bad-key: null}", "invalid env key"},
+		{"PATH value", "env: {PATH: /usr/bin}", "use the path field"},
+		{"PATH null", "env: {PATH: null}", "use the path field"},
+		{"newline", `env: {KEY: "path\nnext"}`, "line break"},
+		{"carriage return", `env: {KEY: "path\rnext"}`, "line break"},
+		{"NUL", `env: {KEY: "path\0next"}`, "NUL"},
+		{"path tab", `path: "/bin\t:/usr/bin"`, "path contains a control character"},
+		{"path NUL", `path: "/bin\0"`, "path contains a control character"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireError(t, fixture(basicDefaults+", "+tc.field, basicPlatform, basicHost, basicRunner), tc.want)
+			requireError(t, fixture(basicDefaults, basicPlatform, basicHost+"\n    "+tc.field, basicRunner), tc.want)
+			requireError(t, fixture(basicDefaults, basicPlatform, basicHost, basicRunner+", "+tc.field), tc.want)
+			if strings.HasPrefix(tc.field, "env:") {
+				requireError(t, fixture(basicDefaults, basicPlatform+", "+tc.field, basicHost, basicRunner), tc.want)
+			}
+		})
+	}
+	requireError(t, fixture(basicDefaults, basicPlatform+", path: /usr/bin", basicHost, basicRunner), "field path not found")
+}
+
 func TestMerge(t *testing.T) {
 	const checksum = "0123456789abcdef0123456789abcdef0123456789ABCDEF0123456789abcdef"
 	cfg := parseFixture(t, `

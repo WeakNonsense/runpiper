@@ -280,6 +280,17 @@ func (m *Manager) ensureTarball(ctx context.Context, t transport.Transport, spec
 	req := transport.ExecRequest{
 		Script: checksumScript + downloadScript, AsRoot: true,
 		Args: []string{dest, strings.ToLower(asset.SHA256), asset.DownloadURL},
+		Env:  make(map[string]string),
+	}
+	for key, value := range spec.Env {
+		if isDownloadEnv(key) {
+			req.Env[key] = value
+		}
+	}
+	for _, key := range spec.UnsetEnv {
+		if isDownloadEnv(key) {
+			req.UnsetEnv = append(req.UnsetEnv, key)
+		}
 	}
 	if raw := os.Getenv("RUNNER_DOWNLOAD_TOKEN"); spec.DownloadURL != "" && raw != "" {
 		auth, err := transport.BuildCurlAuthConfig(raw)
@@ -292,6 +303,16 @@ func (m *Manager) ensureTarball(ctx context.Context, t transport.Transport, spec
 	}
 	_, err := t.Exec(ctx, req)
 	return dest, err
+}
+
+func isDownloadEnv(key string) bool {
+	switch key {
+	case "http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE":
+		return true
+	default:
+		return false
+	}
 }
 
 const checksumScript = `set -eu
@@ -351,7 +372,7 @@ trap 'rm -f -- "$part"' EXIT
 trap 'exit 1' HUP INT TERM
 url=$3
 if [ "${4:-}" = auth ]; then set -- -K -; else set --; fi
-curl -q -fsSL --globoff --proto '=http,https' --proto-redir '=http,https' "$@" -o "$part" -- "$url"
+curl -q -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 60 --globoff --proto '=http,https' --proto-redir '=http,https' "$@" -o "$part" -- "$url"
 actual=$(digest_file "$part")
 if [ -n "$expected" ] && [ "$actual" != "$expected" ]; then
 	printf 'downloaded runner tarball SHA256 mismatch\n' >&2

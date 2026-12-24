@@ -53,6 +53,8 @@ func TestRequestValidation(t *testing.T) {
 		{ExecRequest{Script: "true", AsRoot: true, AsUser: "bot"}, "mutually exclusive"},
 		{ExecRequest{Script: "true", AsUser: "-e"}, "invalid AsUser"},
 		{ExecRequest{Script: "true", Env: map[string]string{"x;true": "value"}}, "invalid environment"},
+		{ExecRequest{Script: "true", UnsetEnv: []string{"A", "x;true"}}, "invalid environment"},
+		{ExecRequest{Script: "true", UnsetEnv: []string{""}}, "invalid environment"},
 	} {
 		transport := &LocalTransport{}
 		_, err := transport.Exec(t.Context(), tc.req)
@@ -84,13 +86,18 @@ func TestBuildCommandPrivilegeAndOrdering(t *testing.T) {
 			req := ExecRequest{
 				Command: []string{"printf", "%s", "literal 'arg'"}, Cwd: "/tmp/bot's dir",
 				Env: map[string]string{"Z_LAST": "$HOME", "A_FIRST": "a'b"}, AsRoot: tc.root, AsUser: tc.user,
+				UnsetEnv: []string{"Z_LAST", "A_FIRST", "Z_LAST"},
 			}
 			got := buildCommand(req, tc.caps)
 			if len(got) <= len(tc.want) || !slices.Equal(got[:len(tc.want)], tc.want) {
 				t.Fatalf("argv = %q; want prefix %q", got, tc.want)
 			}
 			script := got[len(tc.want)]
-			ordered := []string{"CDPATH= cd -- " + ShellQuote(req.Cwd), "export A_FIRST=" + ShellQuote("a'b"), "export Z_LAST='$HOME'", `exec "$@"`}
+			if strings.Count(script, "unset -v Z_LAST\n") != 1 || !slices.Equal(req.UnsetEnv, []string{"Z_LAST", "A_FIRST", "Z_LAST"}) {
+				t.Fatalf("unset deduplication changed the script or request: %q, %q", script, req.UnsetEnv)
+			}
+			ordered := []string{"CDPATH= cd -- " + ShellQuote(req.Cwd), "unset -v A_FIRST\n", "unset -v Z_LAST\n",
+				"export A_FIRST=" + ShellQuote("a'b"), "export Z_LAST='$HOME'", `exec "$@"`}
 			if tc.user != "" {
 				ordered = append([]string{"export PATH=/usr/local/sbin:", "getent passwd 'bot'", "export HOME USER='bot' LOGNAME='bot'"}, ordered...)
 			}
@@ -110,6 +117,29 @@ func TestBuildCommandPrivilegeAndOrdering(t *testing.T) {
 	noCwd := buildCommand(ExecRequest{Command: []string{"pwd"}, AsUser: "bot"}, HostCapabilities{RemoteUser: "root", HasRunuser: true})
 	if len(noCwd) < 7 || !strings.Contains(noCwd[6], `CDPATH= cd -- "$HOME" 2>/dev/null || CDPATH= cd / || exit $?`) {
 		t.Fatalf("AsUser without Cwd should leave privileged cwd (e.g. /root): %q", noCwd)
+	}
+}
+
+func TestUnsetOnlyRequest(t *testing.T) {
+	t.Setenv("RP_INHERITED", "inherited")
+	req := ExecRequest{Command: []string{"sh", "-c", `printf '%s' "${RP_INHERITED-missing}"`}, UnsetEnv: []string{"RP_INHERITED"}}
+	argv := buildCommand(req, HostCapabilities{})
+	var out bytes.Buffer
+	code, err := runProcess(t.Context(), argv, nil, &out, nil)
+	if code != 0 || err != nil || out.String() != "missing" {
+		t.Fatalf("unset-only command returned %d, %q, %v", code, out.String(), err)
+	}
+
+	t.Setenv("RP_OVERLAP", "old")
+	combined := ExecRequest{
+		Command:  []string{"sh", "-c", `printf '%s|%s|%s' "${RP_INHERITED-missing}" "${RP_OVERLAP-missing}" "${RP_LITERAL-missing}"`},
+		UnsetEnv: []string{"RP_INHERITED", "RP_OVERLAP"},
+		Env:      map[string]string{"RP_OVERLAP": "new 'val'", "RP_LITERAL": "$HOME space"},
+	}
+	out.Reset()
+	code, err = runProcess(t.Context(), buildCommand(combined, HostCapabilities{}), nil, &out, nil)
+	if code != 0 || err != nil || out.String() != "missing|new 'val'|$HOME space" {
+		t.Fatalf("combined unset+env command returned %d, %q, %v", code, out.String(), err)
 	}
 }
 

@@ -17,8 +17,9 @@
   - Error messages redact all collected tokens and `RUNNER_DOWNLOAD_TOKEN` before printing.
   - *Note*: GitHub's official `config.sh` only accepts `--token` as a CLI argument, so the one-time token briefly appears in the remote `config.sh` process argv on the target host during registration/removal.
 - **Environment variables**:
-  - Values in YAML `env:` are written to `0644` systemd unit files — store non-secret settings there only (such as `HTTP_PROXY` without credentials).
-  - For sensitive runtime environment variables, point `systemd.environment_file` at a root-owned `0600` file on the target host (note that CI jobs inherit the runner process environment).
+  - YAML `env` values are passed to `config.sh` as the runner user and written to `0644` systemd unit files. Store only non-secret settings there, such as proxy URLs without credentials.
+  - Root downloads receive only the proxy and TLS allowlist. Keep CA bundles and directories used by root downloads owned by root and writable only by trusted administrators.
+  - Store sensitive runtime settings in a root-owned `0600` file on the target host and reference it through `systemd.environment_file`. CI jobs inherit the runner process environment. The environment file applies to the service, and YAML `null` removes matching variables through `UnsetEnvironment=`.
 
 ## Ownership, Crash Recovery & Busy Guards
 
@@ -30,8 +31,9 @@
   # user=<user>
   ```
   `apply`, `remove`, `service`, and `clean --work` refuse to modify or stop units without a matching ownership header.
-- **Crash-safe systemd convergence**: Before modifying a unit or reloading systemd, `runpiper` creates `/run/runpiper/<instance_id>.pending` (in `/run` tmpfs, automatically cleared on host reboot). If SSH disconnects mid-update, the next `apply` detects either `NeedDaemonReload=yes` or the `.pending` marker and completes reload/restart safely.
+- **Crash-safe systemd convergence**: Before updating the managed `.env`, `.path`, or unit file, `runpiper` creates `/run/runpiper/<instance_id>.pending` (in `/run` tmpfs, automatically cleared on host reboot). If SSH disconnects mid-update, the next `apply` detects either `NeedDaemonReload=yes` or the `.pending` marker and completes the reload and restart.
 - **Best-effort busy protection**: Busy detection checks both cgroup v2 (`/sys/fs/cgroup<cg>/cgroup.procs`) and cgroup v1 (`/sys/fs/cgroup/systemd<cg>/cgroup.procs`) for `Runner.Worker` (with a `MainPID` process-tree fallback). Unless `--force` is passed, `runpiper` re-checks for `Runner.Worker` immediately before invoking `systemctl stop`/`restart`.
+- **Runner file updates**: `runpiper` empties `.env` and writes the configured runtime `PATH` to `.path` using atomic replacement as the runner user. Group changes run as root after checking the runner directory for symlink components, and do not dereference the target file.
 
 ## Cleanup & Path Safety
 
