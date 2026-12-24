@@ -366,9 +366,10 @@ hosts:
 		}
 		return []byte("tok-one"), nil
 	}
-	results, applyErr := m.Apply(ctx, ApplyOptions{})
-	if applyErr == nil || prompts != 1 || len(results) != 2 ||
+	report, applyErr := m.Apply(ctx, ApplyOptions{})
+	results := report.Summaries
+	if applyErr == nil || prompts != 1 || len(results) != 2 || len(report.Orphans) != 0 ||
 		!errors.Is(results[0].Err, context.Canceled) || !errors.Is(results[1].Err, context.Canceled) {
-		t.Fatalf("apply after cancel: prompts=%d, err=%v, results=%+v", prompts, applyErr, results)
+		t.Fatalf("apply after cancel: prompts=%d, err=%v, report=%+v", prompts, applyErr, report)
 	}
 }

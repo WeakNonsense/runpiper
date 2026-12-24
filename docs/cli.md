@@ -29,7 +29,7 @@ runpiper status [--only <id|group>]...
 
 - `CONFIG` states: `matched`, `drifted`, `conflict`, `unconfigured`, `broken`, `unreadable`.
 - `VER` shows `<installed>` or `<installed> (cfg <pinned>)` when an auto-updated runner differs from the pinned config version.
-- Also reports undeclared `runpiper-*.service` units (**Orphan runpiper units**) and non-runpiper units (`actions.runner.*.service`, `gh-runner-*.service`) as **Unmanaged runner services**.
+- Also reports undeclared `runpiper-*.service` units (**Orphan runpiper units**, including busy status and copy-pasteable `remove:` commands) and non-runpiper units (`actions.runner.*.service`, `gh-runner-*.service`) as **Unmanaged runner services**.
 - Exits `0` when all host probes succeed (even if runners are stopped or drifted); exits nonzero on probe/transport errors.
 
 ### `runpiper apply`
@@ -57,6 +57,8 @@ runpiper apply [flags]
 For non-interactive `apply` / `remove`, you can also pass a single token via the `RUNNER_TOKEN` environment variable (`--token-stdin` takes precedence over `RUNNER_TOKEN`; both require that the operation needs only 1 distinct token).
 
 Environment and path changes converge on normal `apply` without registration tokens. The first apply after upgrading may restart existing services once to empty `.env` or to set `.path` when `path` is configured. Busy runners skip these changes by default. Use `--wait-idle` to apply them after jobs finish or `--force` to proceed immediately. See [runner environment configuration](configuration.md#runner-environment-proxy--path).
+
+`apply` (including `--dry-run`) never deletes runners removed from configuration. When run without `--only`, it warns on `stderr` about orphaned `runpiper-*.service` units discovered on inspected hosts and prints copy-pasteable `runpiper remove` commands at the end without changing the exit code. Passing `--only` suppresses these host-wide orphan notices.
 
 ### `runpiper remove <instance_id>`
 

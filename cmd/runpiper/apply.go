@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+
 	"github.com/spf13/cobra"
 
 	"github.com/WeakNonsense/runpiper/internal/runner"
@@ -18,8 +20,12 @@ func newApplyCommand(opts *rootOptions) *cobra.Command {
 				return err
 			}
 			options.Hosts = opts.hosts
-			_, err = m.Apply(cmd.Context(), options)
-			return err
+			report, applyErr := m.Apply(cmd.Context(), options)
+			var orphanErr error
+			if cmd.Context().Err() == nil && len(report.Orphans) > 0 {
+				orphanErr = printApplyOrphans(cmd.ErrOrStderr(), report.Orphans, configFlagArg(cmd, opts), len(report.Summaries) > 0)
+			}
+			return errors.Join(applyErr, orphanErr)
 		},
 	}
 	addOnlyFlag(cmd, &options.Only)

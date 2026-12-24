@@ -307,6 +307,7 @@ func TestStatus(t *testing.T) {
 	out, stderr, code := executeManaged(t, filename, fakeManager(alpha, zeta, empty), nil, "status")
 	requireCLIResult(t, out, stderr, code, 0, "  -> diff: work_folder:", "  -> diff: agentName:",
 		"empty: Orphan runpiper units", "user=bot dir=/srv/actions/retired",
+		"remove: runpiper -c "+shellArg(filename)+" remove retired --host empty --wait-idle",
 		"empty: Unmanaged runner services", "actions.runner.legacy.service")
 	var rows []string
 	for _, line := range strings.Split(out, "\n") {
@@ -623,4 +624,171 @@ func TestManagedCommandErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApplyOrphanReminders(t *testing.T) {
+	filename := writeConfig(t, "orphans.yaml", cliFixture)
+	frames := configuredCLIFrames(t, filename, "_work", "active")
+	frames["u.runpiper-old-01.service.unit"] = "ActiveState=active\nUnitFileState=enabled\nbusy=yes"
+	frames["u.runpiper-old-01.service.content"] = "# Managed by runpiper\n# instance_id=old-01\n# runner_dir=/srv/actions/old-01\n# user=bot\n[Unit]\n"
+
+	emptyFrames := map[string]string{
+		"u.runpiper-retired.service.unit":    "ActiveState=inactive\nUnitFileState=disabled",
+		"u.runpiper-retired.service.content": "# Managed by runpiper\n# instance_id=retired\n# runner_dir=/srv/actions/retired\n# user=bot\n[Unit]\n",
+	}
+
+	resolveBot := func(req transport.ExecRequest) (transport.ExecResult, error) {
+		if strings.Contains(req.Script, "id -gn") {
+			return transport.ExecResult{Stdout: "group=bot\n"}, nil
+		}
+		return transport.ExecResult{}, errors.New("unexpected write in dry-run")
+	}
+
+	t.Run("full apply dry-run reports orphans and commands", func(t *testing.T) {
+		alpha := fakeHost("alpha", frames, resolveBot)
+		empty := fakeHost("empty", emptyFrames, nil)
+		out, stderr, code := executeManaged(t, filename, fakeManager(alpha, empty), nil, "apply", "--host", "alpha,empty", "--dry-run")
+		requireCLIResult(t, out, stderr, code, 0,
+			"alpha/single: no changes",
+			"warning: found 2 orphan runpiper unit(s) not declared in config (apply does not delete them):",
+			"alpha  runpiper-old-01.service  active/enabled  busy  user=bot dir=/srv/actions/old-01",
+			"empty  runpiper-retired.service  inactive/disabled  user=bot dir=/srv/actions/retired",
+			"To remove them, run:",
+			"runpiper -c "+shellArg(filename)+" remove old-01 --host alpha --wait-idle",
+			"runpiper -c "+shellArg(filename)+" remove retired --host empty --wait-idle",
+			"--purge-dir", "--local-only",
+		)
+		if !strings.HasPrefix(stderr, "\nwarning:") {
+			t.Fatalf("expected leading blank line before warning when summaries were printed, got:\n%q", stderr)
+		}
+		if strings.Contains(out, "warning:") {
+			t.Fatalf("orphan warning should be written to stderr, not stdout:\n%s", out)
+		}
+	})
+
+	t.Run("only flag suppresses orphan reminders", func(t *testing.T) {
+		alpha := fakeHost("alpha", frames, resolveBot)
+		out, stderr, code := executeManaged(t, filename, fakeManager(alpha), nil, "apply", "--host", "alpha", "--only", "single", "--dry-run")
+		requireCLIResult(t, out, stderr, code, 0, "alpha/single: no changes")
+		if stderr != "" {
+			t.Fatalf("expected empty stderr with --only, got:\n%s", stderr)
+		}
+	})
+
+	t.Run("empty host has no leading blank line", func(t *testing.T) {
+		empty := fakeHost("empty", emptyFrames, nil)
+		out, stderr, code := executeManaged(t, filename, fakeManager(empty), nil, "apply", "--host", "empty", "--dry-run")
+		requireCLIResult(t, out, stderr, code, 0,
+			"warning: found 1 orphan runpiper unit(s)",
+			"To remove it, run:",
+			"runpiper -c "+shellArg(filename)+" remove retired --host empty --wait-idle",
+		)
+		if out != "" || strings.HasPrefix(stderr, "\n") {
+			t.Fatalf("unexpected stdout=%q stderr=%q", out, stderr)
+		}
+	})
+
+	t.Run("invalid and tampered metadata omit remove commands and raw user", func(t *testing.T) {
+		badFrames := map[string]string{
+			"u.runpiper-noheader.service.unit":    "ActiveState=inactive\nUnitFileState=disabled",
+			"u.runpiper-noheader.service.content": "[Unit]\nDescription=custom\n",
+			"u.runpiper-tampered.service.unit":    "ActiveState=active\nUnitFileState=enabled",
+			"u.runpiper-tampered.service.content": "# Managed by runpiper\n# instance_id=tampered\n# runner_dir=/srv/actions/tampered\n# user=bot\x1b[31m\n[Unit]\n",
+			"u.runpiper-rootunit.service.unit":    "ActiveState=inactive\nUnitFileState=disabled",
+			"u.runpiper-rootunit.service.content": "# Managed by runpiper\n# instance_id=rootunit\n# runner_dir=/srv/actions/rootunit\n# user=root\n[Unit]\n",
+		}
+		empty := fakeHost("empty", badFrames, nil)
+		out, stderr, code := executeManaged(t, filename, fakeManager(empty), nil, "apply", "--host", "empty", "--dry-run")
+		requireCLIResult(t, out, stderr, code, 0,
+			"warning: found 3 orphan runpiper unit(s)",
+			"runpiper-noheader.service  inactive/disabled  unit lacks a runpiper ownership header",
+			"runpiper-tampered.service  active/enabled  invalid ownership metadata\n",
+			"runpiper-rootunit.service  inactive/disabled  invalid ownership metadata\n",
+			"lack valid runpiper ownership metadata and must be inspected/removed manually.",
+		)
+		for _, forbidden := range []string{"To remove", "--purge-dir", "\x1b[31m", "user=root", "runpiper-noheader.service: runpiper-noheader.service", "in runpiper-tampered.service"} {
+			if strings.Contains(stderr, forbidden) {
+				t.Fatalf("stderr unexpectedly contained %q:\n%s", forbidden, stderr)
+			}
+		}
+	})
+
+	t.Run("mixed valid and single invalid orphan", func(t *testing.T) {
+		mixedFrames := map[string]string{
+			"u.runpiper-retired.service.unit":     "ActiveState=inactive\nUnitFileState=disabled",
+			"u.runpiper-retired.service.content":  "# Managed by runpiper\n# instance_id=retired\n# runner_dir=/srv/actions/retired\n# user=bot\n[Unit]\n",
+			"u.runpiper-noheader.service.unit":    "ActiveState=active\nUnitFileState=enabled\nbusy=yes",
+			"u.runpiper-noheader.service.content": "[Unit]\nDescription=custom\n",
+		}
+		empty := fakeHost("empty", mixedFrames, nil)
+		_, stderr, code := executeManaged(t, filename, fakeManager(empty), nil, "apply", "--host", "empty", "--dry-run")
+		requireCLIResult(t, "", stderr, code, 0,
+			"To remove the removable unit, run:",
+			"runpiper -c "+shellArg(filename)+" remove retired --host empty --wait-idle",
+			"--purge-dir",
+			"Note: runpiper-noheader.service on empty lacks valid runpiper ownership metadata and must be inspected/removed manually.",
+		)
+	})
+
+	t.Run("partial host failure still reports orphans on healthy host", func(t *testing.T) {
+		zeta := fakeHost("zeta", nil, nil)
+		zeta.PreflightFunc = func(context.Context, bool) (transport.HostCapabilities, error) {
+			return transport.HostCapabilities{}, errors.New("host unreachable")
+		}
+		empty := fakeHost("empty", emptyFrames, nil)
+		_, stderr, code := executeManaged(t, filename, fakeManager(zeta, empty), nil, "apply", "--host", "zeta,empty", "--dry-run")
+		requireCLIResult(t, "", stderr, code, 1,
+			"zeta: host unreachable",
+			"warning: found 1 orphan runpiper unit(s)",
+			"To remove it, run:",
+			"runpiper -c "+shellArg(filename)+" remove retired --host empty --wait-idle",
+			"Error: 1 target(s) failed",
+		)
+	})
+
+	t.Run("status shows busy and sanitizes tampered orphan metadata", func(t *testing.T) {
+		statusFrames := map[string]string{
+			"u.runpiper-busyold.service.unit":     "ActiveState=active\nUnitFileState=enabled\nbusy=yes",
+			"u.runpiper-busyold.service.content":  "# Managed by runpiper\n# instance_id=busyold\n# runner_dir=/srv/actions/busyold\n# user=bot\n[Unit]\n",
+			"u.runpiper-tampered.service.unit":    "ActiveState=active\nUnitFileState=enabled",
+			"u.runpiper-tampered.service.content": "# Managed by runpiper\n# instance_id=tampered\n# runner_dir=/srv/actions/tampered\n# user=bot\x1b[31m\n[Unit]\n",
+		}
+		empty := fakeHost("empty", statusFrames, nil)
+		out, stderr, code := executeManaged(t, filename, fakeManager(empty), nil, "status", "--host", "empty")
+		requireCLIResult(t, out, stderr, code, 0,
+			"empty: Orphan runpiper units",
+			"runpiper-busyold.service  active/enabled  busy  user=bot dir=/srv/actions/busyold",
+			"remove: runpiper -c "+shellArg(filename)+" remove busyold --host empty --wait-idle",
+			"runpiper-tampered.service  active/enabled  invalid ownership metadata\n",
+		)
+		for _, forbidden := range []string{"\x1b[31m", "remove tampered"} {
+			if strings.Contains(out, forbidden) {
+				t.Fatalf("status stdout unexpectedly contained %q:\n%s", forbidden, out)
+			}
+		}
+	})
+
+	t.Run("config flag quoting and RUNPIPER_CONFIG omission", func(t *testing.T) {
+		spaced := writeConfig(t, "my config.yaml", cliFixture)
+		empty := fakeHost("empty", emptyFrames, nil)
+		_, stderr, code := executeManaged(t, spaced, fakeManager(empty), nil, "apply", "--host", "empty", "--dry-run")
+		if code != 0 || !strings.Contains(stderr, "runpiper -c "+transport.ShellQuote(spaced)+" remove retired --host empty --wait-idle") {
+			t.Fatalf("spaced config command mismatch (code=%d):\n%s", code, stderr)
+		}
+
+		if got := removeOrphanCommand("empty", "retired", "-dash.yaml"); got != "runpiper -c=-dash.yaml remove retired --host empty --wait-idle" {
+			t.Fatalf("dash config command = %q", got)
+		}
+
+		t.Setenv("RUNPIPER_CONFIG", filename)
+		var stdout, envStderr bytes.Buffer
+		cmd := newRootCommand(&stdout, &envStderr, func() *runner.Manager { return fakeManager(fakeHost("empty", emptyFrames, nil)) })
+		cmd.SetArgs([]string{"apply", "--host", "empty", "--dry-run"})
+		if gotCode := runCommand(t.Context(), cmd); gotCode != 0 {
+			t.Fatalf("RUNPIPER_CONFIG apply failed: code=%d stderr=%s", gotCode, envStderr.String())
+		}
+		if !strings.Contains(envStderr.String(), "  runpiper remove retired --host empty --wait-idle\n") {
+			t.Fatalf("expected command without -c when RUNPIPER_CONFIG is used, got:\n%s", envStderr.String())
+		}
+	})
 }

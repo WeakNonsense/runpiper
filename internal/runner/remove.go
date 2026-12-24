@@ -51,16 +51,34 @@ func (m *Manager) singleTarget(hostNames []string, id string) (config.HostSpec, 
 	}
 }
 
+// RemovableID validates that an orphan unit carries trustworthy runpiper
+// ownership metadata matching its unit filename and returns its instance ID.
+func (u OrphanUnit) RemovableID() (string, error) {
+	if u.HeaderError != nil {
+		return "", fmt.Errorf("%s: %w", u.UnitName, u.HeaderError)
+	}
+	id := u.Metadata.InstanceID
+	if !instanceIDPattern.MatchString(id) ||
+		u.UnitName != (config.RunnerSpec{InstanceID: id}).UnitName() ||
+		!userPattern.MatchString(u.Metadata.User) ||
+		u.Metadata.User == "root" ||
+		config.ValidateRunnerDir(u.Metadata.RunnerDir) != nil {
+		return "", fmt.Errorf("invalid ownership metadata in %s", u.UnitName)
+	}
+	return id, nil
+}
+
 func findOrphan(host HostProbe, id string) (OrphanUnit, error) {
 	name := (config.RunnerSpec{InstanceID: id}).UnitName()
 	for _, unit := range host.OrphanUnits {
 		if unit.UnitName != name {
 			continue
 		}
-		if unit.HeaderError != nil {
-			return OrphanUnit{}, fmt.Errorf("%s: %w", name, unit.HeaderError)
+		removableID, err := unit.RemovableID()
+		if err != nil {
+			return OrphanUnit{}, err
 		}
-		if unit.Metadata.InstanceID != id || !userPattern.MatchString(unit.Metadata.User) {
+		if removableID != id {
 			return OrphanUnit{}, fmt.Errorf("invalid ownership metadata in %s", name)
 		}
 		return unit, nil

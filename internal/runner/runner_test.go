@@ -699,7 +699,8 @@ printf '%s\n' created > "$TEST_ACCOUNT"
 		}
 		return base(ctx, req)
 	}
-	results, err := m.Apply(t.Context(), ApplyOptions{CreateUsers: true, TokenStdin: true})
+	report, err := m.Apply(t.Context(), ApplyOptions{CreateUsers: true, TokenStdin: true})
+	results := report.Summaries
 	if err != nil || len(results) != 2 || createRequests != 2 ||
 		!slices.Equal(registered, []string{"/srv/runners/worker-01", "/srv/runners/worker-02"}) {
 		t.Fatalf("apply results=%+v, error=%v, create requests=%d, registrations=%q, stderr=%s", results, err, createRequests, registered, stderr)
@@ -1568,5 +1569,81 @@ done
 	}
 	if data, err := os.ReadFile(filepath.Join(installed, "bin/Runner.Listener")); err != nil || string(data) != "new binary" {
 		t.Fatalf("new binary was not extracted: %v, %q", err, data)
+	}
+}
+
+func TestOrphanUnitRemovableIDAndApplyReporting(t *testing.T) {
+	valid := OrphanUnit{
+		UnitName: "runpiper-retired.service",
+		Metadata: systemd.UnitMetadata{InstanceID: "retired", RunnerDir: "/srv/runners/retired", User: "bot"},
+	}
+	if id, err := valid.RemovableID(); err != nil || id != "retired" {
+		t.Fatalf("valid orphan RemovableID() = (%q, %v), want (retired, nil)", id, err)
+	}
+	for name, unit := range map[string]OrphanUnit{
+		"header error": {
+			UnitName:    "runpiper-broken.service",
+			HeaderError: errors.New("unit lacks a runpiper ownership header"),
+		},
+		"mismatched filename": {
+			UnitName: "runpiper-other.service",
+			Metadata: systemd.UnitMetadata{InstanceID: "retired", RunnerDir: "/srv/runners/retired", User: "bot"},
+		},
+		"root user": {
+			UnitName: "runpiper-retired.service",
+			Metadata: systemd.UnitMetadata{InstanceID: "retired", RunnerDir: "/srv/runners/retired", User: "root"},
+		},
+		"unsafe user": {
+			UnitName: "runpiper-retired.service",
+			Metadata: systemd.UnitMetadata{InstanceID: "retired", RunnerDir: "/srv/runners/retired", User: "bot\x1b[31m"},
+		},
+		"protected runner dir": {
+			UnitName: "runpiper-retired.service",
+			Metadata: systemd.UnitMetadata{InstanceID: "retired", RunnerDir: "/etc", User: "bot"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if id, err := unit.RemovableID(); err == nil || id != "" {
+				t.Fatalf("RemovableID() = (%q, %v), want error", id, err)
+			}
+		})
+	}
+
+	spec := testSpec()
+	frames := configuredFrames(t, spec, "active")
+	frames["u.runpiper-retired.service.unit"] = "ActiveState=active\nUnitFileState=enabled\nbusy=yes"
+	frames["u.runpiper-retired.service.content"] = "# Managed by runpiper\n# instance_id=retired\n# runner_dir=/srv/runners/retired\n# user=bot\n[Unit]\n"
+	emptyHost := config.HostSpec{Name: "empty", Local: true}
+	emptyFrames := map[string]string{
+		"u.runpiper-last.service.unit":    "ActiveState=inactive\nUnitFileState=disabled",
+		"u.runpiper-last.service.content": "# Managed by runpiper\n# instance_id=last\n# runner_dir=/srv/runners/last\n# user=bot\n[Unit]\n",
+	}
+	m, _, _, _ := fixture(t, append(oneHost(spec), emptyHost), map[string]map[string]string{
+		spec.Host: frames,
+		"empty":   emptyFrames,
+	})
+
+	report, err := m.Apply(t.Context(), ApplyOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("Apply(DryRun) error = %v", err)
+	}
+	if len(report.Orphans) != 2 || report.Orphans[0].Host != spec.Host || len(report.Orphans[0].Units) != 1 ||
+		!report.Orphans[0].Units[0].Busy || report.Orphans[1].Host != "empty" || len(report.Orphans[1].Units) != 1 {
+		t.Fatalf("unexpected Apply orphans: %+v", report.Orphans)
+	}
+
+	filtered, err := m.Apply(t.Context(), ApplyOptions{DryRun: true, Only: []string{spec.InstanceID}})
+	if err != nil {
+		t.Fatalf("Apply(Only) error = %v", err)
+	}
+	if len(filtered.Orphans) != 0 {
+		t.Fatalf("Apply with --only should omit orphans, got %+v", filtered.Orphans)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	canceled, err := m.Apply(ctx, ApplyOptions{DryRun: true})
+	if err != nil || len(canceled.Orphans) != 0 {
+		t.Fatalf("canceled Apply should omit orphans, got err=%v orphans=%+v", err, canceled.Orphans)
 	}
 }

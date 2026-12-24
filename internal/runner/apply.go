@@ -36,23 +36,23 @@ type applyPlan struct {
 	summary                                                     RunnerSummary
 }
 
-func (m *Manager) Apply(ctx context.Context, options ApplyOptions) ([]RunnerSummary, error) {
+func (m *Manager) Apply(ctx context.Context, options ApplyOptions) (ApplyReport, error) {
 	hosts, selected, err := m.selectTargets(options.Hosts, options.Only)
 	if err != nil {
-		return nil, err
+		return ApplyReport{}, err
 	}
 	var local localTarball
 	if options.Tarball != "" {
 		local, err = readLocalTarball(options.Tarball)
 		if err != nil {
-			return nil, err
+			return ApplyReport{}, err
 		}
 	}
 	inspected := m.inspectHosts(ctx, hosts, ProbeOptions{RequirePrivilege: true})
 	defer closeHosts(inspected)
 	if local.path != "" {
 		if err := validateTarballTargets(inspected, selected, local); err != nil {
-			return nil, err
+			return ApplyReport{}, err
 		}
 	}
 
@@ -83,10 +83,10 @@ func (m *Manager) Apply(ctx context.Context, options ApplyOptions) ([]RunnerSumm
 	if !options.DryRun && len(distinct) != 0 {
 		provider = m.tokenProvider(options.TokenStdin)
 	}
-	var results []RunnerSummary
+	var report ApplyReport
 	for i, host := range inspected {
 		if host.Err != nil {
-			results = append(results, RunnerSummary{Host: host.Host.Name, Err: host.Err})
+			report.Summaries = append(report.Summaries, RunnerSummary{Host: host.Host.Name, Err: host.Err})
 			continue
 		}
 		for _, plan := range plans[i] {
@@ -97,10 +97,20 @@ func (m *Manager) Apply(ctx context.Context, options ApplyOptions) ([]RunnerSumm
 					plan.summary.Err = m.executeApply(ctx, host.transport, &plan, local, provider, len(distinct), options)
 				}
 			}
-			results = append(results, plan.summary)
+			report.Summaries = append(report.Summaries, plan.summary)
 		}
 	}
-	return results, m.report(results)
+	if len(options.Only) == 0 && ctx.Err() == nil {
+		for _, host := range inspected {
+			if host.Err == nil && len(host.OrphanUnits) > 0 {
+				report.Orphans = append(report.Orphans, HostOrphans{
+					Host:  host.Host.Name,
+					Units: slices.Clone(host.OrphanUnits),
+				})
+			}
+		}
+	}
+	return report, m.report(report.Summaries)
 }
 
 func resolvedSpec(spec config.RunnerSpec, caps transport.HostCapabilities) config.RunnerSpec {

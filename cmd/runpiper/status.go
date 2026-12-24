@@ -28,14 +28,14 @@ func newStatusCommand(opts *rootOptions) *cobra.Command {
 				return err
 			}
 			probes := m.InspectHosts(cmd.Context(), hosts, runner.ProbeOptions{IncludeWorkSize: true})
-			return printStatus(cmd.OutOrStdout(), probes, filtered)
+			return printStatus(cmd.OutOrStdout(), probes, filtered, configFlagArg(cmd, opts))
 		},
 	}
 	addOnlyFlag(cmd, &only)
 	return cmd
 }
 
-func printStatus(w io.Writer, probes []runner.HostProbe, filtered map[string]map[string]bool) error {
+func printStatus(w io.Writer, probes []runner.HostProbe, filtered map[string]map[string]bool, configArg string) error {
 	out := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	if _, err := fmt.Fprintln(out, "HOST\tINSTANCE\tCONFIG\tVER\tBUSY\tSERVICE\t_WORK"); err != nil {
 		return err
@@ -65,7 +65,7 @@ func printStatus(w io.Writer, probes []runner.HostProbe, filtered map[string]map
 	}
 	for _, host := range probes {
 		if host.Err == nil {
-			if err := printDiscoveredUnits(w, host); err != nil {
+			if err := printDiscoveredUnits(w, host, configArg); err != nil {
 				return errors.Join(errors.Join(probeErrors...), err)
 			}
 		}
@@ -107,18 +107,20 @@ func serviceStatus(active, enabled string) string {
 	return cmp.Or(active, enabled, "-")
 }
 
-func printDiscoveredUnits(w io.Writer, host runner.HostProbe) error {
+func printDiscoveredUnits(w io.Writer, host runner.HostProbe, configArg string) error {
 	if len(host.OrphanUnits) > 0 {
 		if _, err := fmt.Fprintf(w, "\n%s: Orphan runpiper units\n", host.Host.Name); err != nil {
 			return err
 		}
 		for _, unit := range host.OrphanUnits {
-			detail := fmt.Sprintf("user=%s dir=%s", unit.Metadata.User, unit.Metadata.RunnerDir)
-			if unit.HeaderError != nil {
-				detail = unit.HeaderError.Error()
-			}
-			if _, err := fmt.Fprintf(w, "  %s  %s  %s\n", unit.UnitName, serviceStatus(unit.ActiveState, unit.UnitFileState), detail); err != nil {
+			id, detail, removable := orphanDetail(unit)
+			if _, err := fmt.Fprintf(w, "  %s  %s  %s\n", unit.UnitName, orphanState(unit), detail); err != nil {
 				return err
+			}
+			if removable {
+				if _, err := fmt.Fprintf(w, "    remove: %s\n", removeOrphanCommand(host.Host.Name, id, configArg)); err != nil {
+					return err
+				}
 			}
 		}
 	}

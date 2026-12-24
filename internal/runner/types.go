@@ -99,6 +99,16 @@ type OrphanUnit struct {
 	content       string
 }
 
+type HostOrphans struct {
+	Host  string
+	Units []OrphanUnit
+}
+
+type ApplyReport struct {
+	Summaries []RunnerSummary
+	Orphans   []HostOrphans
+}
+
 type UnmanagedUnit struct {
 	UnitName      string
 	ActiveState   string
