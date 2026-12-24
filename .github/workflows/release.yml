@@ -1,0 +1,164 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (SemVer, e.g. v0.0.1 or v0.0.1-rc.1)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark release as pre-release (auto-enabled when tag contains "-")'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          else
+            RELEASE_TAG="${INPUT_TAG}"
+          fi
+          RELEASE_TAG="$(printf '%s' "${RELEASE_TAG}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+
+          SEMVER_REGEX='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          if ! [[ "${RELEASE_TAG}" =~ ${SEMVER_REGEX} ]]; then
+            echo "::error::Invalid release tag '${RELEASE_TAG}'. Expected SemVer such as v0.0.1 or v0.0.1-rc.1."
+            exit 1
+          fi
+
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            if existing_commit="$(git rev-parse -q --verify "refs/tags/${RELEASE_TAG}^{commit}" 2>/dev/null)"; then
+              head_commit="$(git rev-parse HEAD)"
+              if [ "${existing_commit}" != "${head_commit}" ]; then
+                echo "::error::Tag '${RELEASE_TAG}' already exists at ${existing_commit}, which differs from HEAD (${head_commit})."
+                exit 1
+              fi
+            fi
+          fi
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "::error::GitHub Release '${RELEASE_TAG}' already exists."
+            exit 1
+          fi
+
+          PRERELEASE="false"
+          if [[ "${RELEASE_TAG}" == *-* ]] || [ "${INPUT_PRERELEASE}" = "true" ]; then
+            PRERELEASE="true"
+          fi
+
+          {
+            echo "tag=${RELEASE_TAG}"
+            echo "version=${RELEASE_TAG#v}"
+            echo "prerelease=${PRERELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      - name: Verify tests and cross-platform vet
+        run: |
+          set -euo pipefail
+          go version
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS="${target%/*}" GOARCH="${target#*/}" go vet ./...
+          done
+          go test -race -count=1 ./...
+
+      - name: Build and archive release binaries
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            pkg="runpiper_${RELEASE_VERSION}_${os}_${arch}"
+            stage="dist/${pkg}"
+            mkdir -p "${stage}/config"
+
+            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build \
+              -trimpath \
+              -ldflags "-s -w -X main.version=${RELEASE_TAG}" \
+              -o "${stage}/runpiper" \
+              ./cmd/runpiper
+
+            cp LICENSE README.md "${stage}/"
+            cp config/config.example.yaml "${stage}/config/config.example.yaml"
+
+            if [ "${os}" = "linux" ] && [ "${arch}" = "amd64" ]; then
+              got="$("${stage}/runpiper" version)"
+              if [ "${got}" != "runpiper ${RELEASE_TAG}" ]; then
+                echo "::error::Version mismatch: got '${got}', want 'runpiper ${RELEASE_TAG}'"
+                exit 1
+              fi
+              "${stage}/runpiper" validate -c "${stage}/config/config.example.yaml" >/dev/null
+            fi
+
+            tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+            rm -rf "${stage}"
+          done
+
+          (cd dist && LC_ALL=C sha256sum runpiper_*.tar.gz > checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          ARGS=(
+            release create "${RELEASE_TAG}"
+            dist/runpiper_*.tar.gz
+            dist/checksums.txt
+            --title "${RELEASE_TAG}"
+            --generate-notes
+          )
+          if [ "${PRERELEASE}" = "true" ]; then
+            ARGS+=(--prerelease)
+          fi
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            ARGS+=(--target "${GITHUB_SHA}")
+          fi
+
+          gh "${ARGS[@]}"

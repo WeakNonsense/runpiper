@@ -1,0 +1,39 @@
+# Security & Trust Boundaries
+
+## User & Host Isolation
+
+- **Distinct trust domains require isolation**: GitHub Actions jobs running under the same Linux `user` can read each other's `_work` directories, `.runner`, and `.credentials` files.
+  - Assign separate non-root Linux `user` accounts when hosting different organizations or trust levels on one machine (e.g., internal GHES vs. public GitHub.com).
+  - Use separate Linux hosts when workload-level OS/Docker/kernel isolation is required.
+- **No root runners**: `user: root` is rejected during configuration validation.
+- **Shared parent directories**: When creating a new runner directory, `runpiper` creates parent directories as `root:root` before applying `user:group` ownership to the leaf `runner_dir` only, preventing one runner user from renaming or swapping sibling runner directories.
+
+## Token & Secret Handling
+
+- **No long-lived admin PATs**: `runpiper` uses short-lived (1-hour) GitHub Web UI registration and removal tokens only when registering, reconfiguring, or removing runners.
+- **In-memory reuse & hidden input**: Interactive prompts use `golang.org/x/term.ReadPassword` and cache tokens in memory per `(purpose, target_url)` for the lifetime of a single CLI run. For non-interactive single-target runs, `--token-stdin` or `RUNNER_TOKEN` may be used (`--token-stdin` takes precedence). Tokens are never written to disk, YAML files, or systemd units.
+- **Transport isolation**:
+  - Static remote shell scripts run via `sh -c <script> -- <args...>`, reserving `stdin` exclusively for secrets (`IFS= read -r`), `curl -K -` headers, or tarball uploads.
+  - Error messages redact all collected tokens and `RUNNER_DOWNLOAD_TOKEN` before printing.
+  - *Note*: GitHub's official `config.sh` only accepts `--token` as a CLI argument, so the one-time token briefly appears in the remote `config.sh` process argv on the target host during registration/removal.
+- **Environment variables**:
+  - Values in YAML `env:` are written to `0644` systemd unit files — store non-secret settings there only (such as `HTTP_PROXY` without credentials).
+  - For sensitive runtime environment variables, point `systemd.environment_file` at a root-owned `0600` file on the target host (note that CI jobs inherit the runner process environment).
+
+## Ownership, Crash Recovery & Busy Guards
+
+- **Strict unit ownership**: Every unit managed by `runpiper` begins with:
+  ```ini
+  # Managed by runpiper
+  # instance_id=<id>
+  # runner_dir=<dir>
+  # user=<user>
+  ```
+  `apply`, `remove`, `service`, and `clean --work` refuse to modify or stop units without a matching ownership header.
+- **Crash-safe systemd convergence**: Before modifying a unit or reloading systemd, `runpiper` creates `/run/runpiper/<instance_id>.pending` (in `/run` tmpfs, automatically cleared on host reboot). If SSH disconnects mid-update, the next `apply` detects either `NeedDaemonReload=yes` or the `.pending` marker and completes reload/restart safely.
+- **Best-effort busy protection**: Busy detection checks both cgroup v2 (`/sys/fs/cgroup<cg>/cgroup.procs`) and cgroup v1 (`/sys/fs/cgroup/systemd<cg>/cgroup.procs`) for `Runner.Worker` (with a `MainPID` process-tree fallback). Unless `--force` is passed, `runpiper` re-checks for `Runner.Worker` immediately before invoking `systemctl stop`/`restart`.
+
+## Cleanup & Path Safety
+
+- `clean --work` and `clean --diag` execute strictly as the non-root runner `user` (never root), verify that neither `runner_dir` nor the target subdirectory is a symlink, verify `.runner`'s actual `workFolder` matches config before `--work` cleanup, and use `find -P`.
+- `remove --purge-dir` re-validates protected system paths, ensures the target directory does not overlap `cache_dir` or any other configured instance on that host, and refuses to delete symlinks.

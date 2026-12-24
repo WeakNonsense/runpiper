@@ -1,0 +1,36 @@
+package main
+
+import (
+	"github.com/spf13/cobra"
+
+	"github.com/WeakNonsense/runpiper/internal/runner"
+)
+
+func newApplyCommand(opts *rootOptions) *cobra.Command {
+	var options runner.ApplyOptions
+	cmd := &cobra.Command{
+		Use:   "apply",
+		Short: "Converge runner installations and services",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			m, err := opts.manager(cmd, options.Only)
+			if err != nil {
+				return err
+			}
+			options.Hosts = opts.hosts
+			_, err = m.Apply(cmd.Context(), options)
+			return err
+		},
+	}
+	addOnlyFlag(cmd, &options.Only)
+	addIdleFlags(cmd, &options.IdleOptions)
+	flags := cmd.Flags()
+	flags.BoolVar(&options.DryRun, "dry-run", false, "Print planned actions without making changes")
+	flags.BoolVar(&options.Reconfigure, "reconfigure", false, "Register the runner again with the configured settings")
+	flags.BoolVar(&options.ReinstallBinary, "reinstall-binary", false, "Reinstall the runner package")
+	flags.BoolVar(&options.Replace, "replace", false, "Replace an existing GitHub runner with the same name during registration")
+	flags.BoolVar(&options.CreateUsers, "create-users", false, "Create missing runner users")
+	flags.StringVar(&options.Tarball, "tarball", "", "Install from a local runner tarball")
+	flags.BoolVar(&options.TokenStdin, "token-stdin", false, "Read a single token from stdin")
+	return cmd
+}

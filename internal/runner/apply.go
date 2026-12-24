@@ -1,0 +1,577 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path"
+	"slices"
+	"strings"
+
+	"github.com/WeakNonsense/runpiper/internal/config"
+	"github.com/WeakNonsense/runpiper/internal/systemd"
+	"github.com/WeakNonsense/runpiper/internal/token"
+	"github.com/WeakNonsense/runpiper/internal/transport"
+)
+
+const (
+	registration = "registration"
+	removal      = "removal"
+)
+
+type tokenRequest struct {
+	purpose, targetURL, uiURL string
+}
+
+type applyPlan struct {
+	probe InstanceProbe
+	spec  config.RunnerSpec
+	group string
+	unit  string
+
+	createUser, install, register, unregister, stop, syncRunSvc bool
+	removeToken, registerToken                                  tokenRequest
+	summary                                                     RunnerSummary
+}
+
+func (m *Manager) Apply(ctx context.Context, options ApplyOptions) ([]RunnerSummary, error) {
+	hosts, selected, err := m.selectTargets(options.Hosts, options.Only)
+	if err != nil {
+		return nil, err
+	}
+	var local localTarball
+	if options.Tarball != "" {
+		local, err = readLocalTarball(options.Tarball)
+		if err != nil {
+			return nil, err
+		}
+	}
+	inspected := m.inspectHosts(ctx, hosts, ProbeOptions{RequirePrivilege: true})
+	defer closeHosts(inspected)
+	if local.path != "" {
+		if err := validateTarballTargets(inspected, selected, local); err != nil {
+			return nil, err
+		}
+	}
+
+	plans := make([][]applyPlan, len(inspected))
+	distinct := make(map[[2]string]bool)
+	for i, host := range inspected {
+		if host.Err != nil {
+			continue
+		}
+		for _, p := range host.Instances {
+			if !selected[p.Spec.Host][p.Spec.InstanceID] {
+				continue
+			}
+			plan := m.planApply(ctx, host, p, options)
+			plans[i] = append(plans[i], plan)
+			if plan.summary.Err != nil {
+				continue
+			}
+			for _, request := range []tokenRequest{plan.removeToken, plan.registerToken} {
+				if request.purpose != "" {
+					distinct[[2]string{request.purpose, config.NormalizeURL(request.targetURL)}] = true
+				}
+			}
+		}
+	}
+
+	var provider *token.Provider
+	if !options.DryRun && len(distinct) != 0 {
+		provider = m.tokenProvider(options.TokenStdin)
+	}
+	var results []RunnerSummary
+	for i, host := range inspected {
+		if host.Err != nil {
+			results = append(results, RunnerSummary{Host: host.Host.Name, Err: host.Err})
+			continue
+		}
+		for _, plan := range plans[i] {
+			if plan.summary.Err == nil && !options.DryRun {
+				plan.summary.Err = m.executeApply(ctx, host.transport, plan, local, provider, len(distinct), options)
+			}
+			results = append(results, plan.summary)
+		}
+	}
+	return results, m.report(results)
+}
+
+func resolvedSpec(spec config.RunnerSpec, caps transport.HostCapabilities) config.RunnerSpec {
+	if spec.Arch == "auto" {
+		spec.Arch = caps.Arch
+	}
+	return spec
+}
+
+func validateTarballTargets(hosts []inspectedHost, selected map[string]map[string]bool, local localTarball) error {
+	arch := ""
+	for _, host := range hosts {
+		for _, p := range host.Instances {
+			if !selected[p.Spec.Host][p.Spec.InstanceID] {
+				continue
+			}
+			spec := resolvedSpec(p.Spec, host.Capabilities)
+			if arch != "" && arch != spec.Arch {
+				return fmt.Errorf("--tarball requires a single target architecture, found %s and %s", arch, spec.Arch)
+			}
+			arch = spec.Arch
+			if err := local.validate(spec); err != nil {
+				return fmt.Errorf("%s/%s: %w", spec.Host, spec.InstanceID, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Manager) planApply(ctx context.Context, host inspectedHost, p InstanceProbe, options ApplyOptions) (plan applyPlan) {
+	spec := resolvedSpec(p.Spec, host.Capabilities)
+	plan.spec, plan.probe = spec, p
+	plan.summary = RunnerSummary{Host: host.Host.Name, InstanceID: spec.InstanceID}
+	switch p.State {
+	case StateUnreadable:
+		plan.summary.Err = fmt.Errorf("%s is unreadable", spec.RunnerDir)
+		return plan
+	case StateConflict, StateBroken, StateDrifted:
+		if !options.Reconfigure {
+			if p.State == StateDrifted {
+				plan.summary.Actions = []string{"warning: configuration drift: " + strings.Join(p.Diffs, "; ")}
+			} else {
+				plan.summary.Err = fmt.Errorf("configuration is %s: %s; use --reconfigure", p.State, strings.Join(p.Diffs, "; "))
+			}
+			return plan
+		}
+	}
+	if p.Unit.Exists {
+		header, managed, err := systemd.ParseManagedHeader(p.Unit.Content)
+		if err != nil || !managed || header.InstanceID != spec.InstanceID {
+			plan.summary.Err = fmt.Errorf("verify runpiper ownership of %s", spec.UnitPath())
+			return plan
+		}
+	}
+
+	plan.register = p.State == StateUnconfigured || options.Reconfigure
+	plan.unregister = options.Reconfigure && p.State != StateUnconfigured && p.State != StateBroken
+	if plan.unregister {
+		oldURL := p.Runner.GitHubURL
+		uiURL := token.RemovalUIURLFromGitHubURL(oldURL)
+		if uiURL == "" {
+			plan.summary.Err = fmt.Errorf("invalid removal URL in .runner")
+			return plan
+		}
+		plan.removeToken = tokenRequest{removal, oldURL, uiURL}
+	}
+	if plan.register {
+		plan.registerToken = tokenRequest{registration, spec.TargetURL(), spec.NewRunnerUIURL()}
+	}
+	plan.install = !p.ListenerExists || options.ReinstallBinary || options.Tarball != ""
+	plan.stop = p.Unit.Exists && (plan.register || plan.install)
+
+	plan.group, plan.createUser, plan.summary.Err = resolveUser(ctx, host.transport, spec, options.CreateUsers)
+	if plan.summary.Err != nil {
+		return plan
+	}
+	plan.syncRunSvc = plan.register || plan.install || !p.RunSvcSynced || p.runSvcOwner != spec.User+":"+plan.group
+	plan.unit, plan.summary.Err = systemd.RenderUnit(spec, plan.group)
+	if plan.summary.Err != nil {
+		return plan
+	}
+	if p.Unit.Exists && p.Busy && !plan.stop && !options.WaitIdle && !options.Force && needsUnitRestart(p.Unit, plan.unit) {
+		plan.summary.Actions = []string{"warning: runner is busy; skipping unit update"}
+		return plan
+	}
+	plan.summary.Actions = plan.actions(options)
+	return plan
+}
+
+func (p applyPlan) actions(options ApplyOptions) []string {
+	var actions []string
+	if p.createUser {
+		actions = append(actions, fmt.Sprintf("create user %s", p.spec.User))
+	}
+	if p.stop {
+		action := "stop " + p.spec.UnitName()
+		if !options.Force {
+			action = "check idle and " + action
+		}
+		actions = append(actions, action)
+	}
+	if p.unregister {
+		actions = append(actions, "request removal token at "+p.removeToken.uiURL, "unregister runner")
+	}
+	if p.probe.State == StateBroken {
+		actions = append(actions, "clear leftover local registration")
+	}
+	if p.install {
+		source := options.Tarball
+		if source == "" {
+			source = "runner release " + p.spec.Version + " (" + p.spec.Arch + ")"
+			if p.spec.DownloadURL != "" {
+				source = "custom runner release " + p.spec.Version + " (" + p.spec.Arch + ")"
+			}
+		}
+		actions = append(actions, "verify cache or acquire "+source, "extract runner binaries")
+	}
+	if p.register {
+		actions = append(actions, "request registration token at "+p.registerToken.uiURL, "register runner", "write "+MetaFilename)
+	}
+	if p.syncRunSvc {
+		actions = append(actions, "sync runsvc.sh")
+	}
+	switch {
+	case !p.probe.Unit.Exists:
+		actions = append(actions, "write unit, reload systemd, enable and start")
+	case needsUnitRestart(p.probe.Unit, p.unit):
+		action := "mark pending, converge unit, reload systemd, enable and restart"
+		if !options.Force {
+			action = "check idle, " + action
+		}
+		actions = append(actions, action)
+	default:
+		if p.probe.Unit.UnitFileState != "enabled" {
+			actions = append(actions, "enable unit")
+		}
+		if p.stop || p.probe.Unit.ActiveState != "active" {
+			actions = append(actions, "start unit")
+		}
+	}
+	return actions
+}
+
+const resolveUserScript = `set -eu
+if ! id -u -- "$1" >/dev/null 2>&1; then
+	printf 'missing\n'
+	exit 0
+fi
+if [ -n "$2" ]; then group=$2; else group=$(id -gn -- "$1"); fi
+printf 'group=%s\n' "$group"
+`
+
+func resolveUser(ctx context.Context, t transport.Transport, spec config.RunnerSpec, allowCreate bool) (string, bool, error) {
+	result, err := t.Exec(ctx, transport.ExecRequest{Script: resolveUserScript, Args: []string{spec.User, spec.Group}, AsRoot: true})
+	if err != nil {
+		return "", false, err
+	}
+	output := strings.TrimSuffix(result.Stdout, "\n")
+	if output == "missing" {
+		if allowCreate {
+			if spec.Group != "" {
+				return spec.Group, true, nil
+			}
+			return spec.User, true, nil
+		}
+		return "", false, fmt.Errorf("user %q does not exist; use --create-users", spec.User)
+	}
+	group, ok := strings.CutPrefix(output, "group=")
+	if !ok || group == "" {
+		return "", false, fmt.Errorf("could not resolve group of %q", spec.User)
+	}
+	return group, false, nil
+}
+
+const createUserScript = `set -eu
+if ! id -u -- "$1" >/dev/null 2>&1; then
+	useradd -m -s /bin/bash -- "$1"
+fi
+`
+
+func (m *Manager) executeApply(ctx context.Context, t transport.Transport, plan applyPlan, local localTarball, provider *token.Provider, distinct int, options ApplyOptions) error {
+	if len(plan.summary.Actions) == 0 || strings.HasPrefix(plan.summary.Actions[0], "warning:") {
+		return nil
+	}
+	spec := plan.spec
+	unit := plan.probe.Unit
+	busy := plan.probe.Busy
+	if plan.stop {
+		if err := m.ensureIdle(ctx, t, spec.UnitName(), busy, options.IdleOptions); err != nil {
+			return err
+		}
+	}
+	var secret string
+	var err error
+	// Validate the token source before making changes. Fetch the registration
+	// token after successful unregister when both purposes are required.
+	if plan.unregister {
+		secret, err = provider.Get(removal, plan.removeToken.targetURL, plan.removeToken.uiURL, distinct)
+	} else if plan.register {
+		secret, err = provider.Get(registration, plan.registerToken.targetURL, plan.registerToken.uiURL, distinct)
+	}
+	if err != nil {
+		return err
+	}
+	if plan.createUser {
+		if err := execRoot(ctx, t, createUserScript, spec.User); err != nil {
+			return err
+		}
+		plan.group, _, err = resolveUser(ctx, t, spec, false)
+		if err != nil {
+			return err
+		}
+		plan.unit, err = systemd.RenderUnit(spec, plan.group)
+		if err != nil {
+			return err
+		}
+	}
+	if plan.stop {
+		if err := changeService(ctx, t, spec.UnitName(), ServiceStop, options.Force); err != nil {
+			return err
+		}
+		unit.ActiveState, busy = "inactive", false
+	}
+	if plan.unregister {
+		if err := runnerConfig(ctx, t, spec, secret, provider.Secrets(), "remove", "--unattended"); err != nil {
+			return fmt.Errorf("unregister runner: %w", err)
+		}
+		secret, err = provider.Get(registration, plan.registerToken.targetURL, plan.registerToken.uiURL, distinct)
+		if err != nil {
+			return err
+		}
+	}
+	if plan.probe.State == StateBroken {
+		if err := clearRegistration(ctx, t, spec); err != nil {
+			return err
+		}
+	}
+	if plan.install {
+		tarball, err := m.ensureTarball(ctx, t, spec, local)
+		if err != nil {
+			return err
+		}
+		if err := installRunner(ctx, t, spec, plan.group, tarball); err != nil {
+			return err
+		}
+	}
+	if plan.register {
+		if err := runnerConfig(ctx, t, spec, secret, provider.Secrets(), registrationArgs(spec, options.Replace)...); err != nil {
+			return fmt.Errorf("register runner: %w", err)
+		}
+		meta, err := MarshalDeployMeta(spec)
+		if err != nil {
+			return err
+		}
+		if err := writeFile(ctx, t, path.Join(spec.RunnerDir, MetaFilename), string(meta), spec.User); err != nil {
+			return err
+		}
+	}
+	if plan.syncRunSvc {
+		_, err := t.Exec(ctx, transport.ExecRequest{Script: syncRunSvcScript, Cwd: spec.RunnerDir, AsUser: spec.User})
+		if err != nil {
+			return err
+		}
+		if err := rootCommand(ctx, t, "chgrp", "--no-dereference", "--", plan.group, path.Join(spec.RunnerDir, "runsvc.sh")); err != nil {
+			return err
+		}
+	}
+	return m.convergeUnit(ctx, t, spec, unit, plan.unit, busy, options.IdleOptions)
+}
+
+func registrationArgs(spec config.RunnerSpec, replace bool) []string {
+	args := []string{"--unattended", "--url", spec.TargetURL(), "--name", spec.RunnerName, "--work", spec.WorkFolder}
+	if spec.Scope != "repo" && spec.RunnerGroup != "" {
+		args = append(args, "--runnergroup", spec.RunnerGroup)
+	}
+	if len(spec.Labels) != 0 {
+		args = append(args, "--labels", strings.Join(spec.Labels, ","))
+	}
+	if spec.Replace || replace {
+		args = append(args, "--replace")
+	}
+	if spec.Ephemeral {
+		args = append(args, "--ephemeral")
+	}
+	if spec.DisableUpdate {
+		args = append(args, "--disableupdate")
+	}
+	return args
+}
+
+const runnerConfigScript = `set -eu
+IFS= read -r RUNNER_TOKEN
+exec ./config.sh "$@" --token "$RUNNER_TOKEN"
+`
+
+func runnerConfig(ctx context.Context, t transport.Transport, spec config.RunnerSpec, secret string, redact []string, args ...string) error {
+	_, err := t.Exec(ctx, transport.ExecRequest{
+		Script: runnerConfigScript, Args: args, AsUser: spec.User, Cwd: spec.RunnerDir,
+		Stdin: strings.NewReader(secret + "\n"), Redact: redact,
+	})
+	return err
+}
+
+const extractRunnerScript = `set -eu
+exec tar --extract --gzip --file "$1" --no-same-owner --anchored \
+	--no-wildcards --exclude=.runner --exclude=./.runner \
+	--exclude=.runpiper-meta.json --exclude=./.runpiper-meta.json \
+	--exclude=_work --exclude=./_work --exclude="$2" --exclude="./$2" \
+	--wildcards --exclude='.credentials*' --exclude='./.credentials*'
+`
+
+const prepareRunnerDirScript = `set -eu
+[ "$(realpath -m -- "$1")" = "$1" ]
+if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+	parent=${1%/*}
+	[ -z "$parent" ] || mkdir -p -- "$parent"
+	install -d -m 0755 -o "$2" -g "$3" -- "$1"
+fi
+[ -d "$1" ] && [ ! -L "$1" ]
+`
+
+func installRunner(ctx context.Context, t transport.Transport, spec config.RunnerSpec, group, tarball string) error {
+	if err := execRoot(ctx, t, prepareRunnerDirScript, spec.RunnerDir, spec.User, group); err != nil {
+		return err
+	}
+	_, err := t.Exec(ctx, transport.ExecRequest{
+		Script: extractRunnerScript, Args: []string{tarball, spec.WorkFolder}, AsUser: spec.User, Cwd: spec.RunnerDir,
+	})
+	return err
+}
+
+const syncRunSvcScript = `set -eu
+part=$(mktemp -- .runsvc.sh.part.XXXXXXXX)
+trap 'rm -f -- "$part"' EXIT
+install -m 0755 -- bin/runsvc.sh "$part"
+mv -fT -- "$part" runsvc.sh
+`
+
+const writeFileScript = `set -eu
+part=$(mktemp -- "${1%/*}/.${1##*/}.part.XXXXXXXX")
+trap 'rm -f -- "$part"' EXIT
+cat > "$part"
+chmod 0644 -- "$part"
+mv -fT -- "$part" "$1"
+`
+
+const restoreUnitContextScript = `set -eu
+if command -v getenforce >/dev/null && command -v restorecon >/dev/null && [ "$(getenforce)" = Enforcing ]; then
+	restorecon -- "$1"
+fi
+`
+
+func writeFile(ctx context.Context, t transport.Transport, filename, content, user string) error {
+	_, err := t.Exec(ctx, transport.ExecRequest{
+		Script: writeFileScript, Args: []string{filename},
+		Stdin: strings.NewReader(content), AsRoot: user == "", AsUser: user,
+	})
+	return err
+}
+
+const markPendingScript = `set -eu
+install -d -m 0755 -- "${1%/*}"
+install -m 0644 -- /dev/null "$1"
+`
+
+func needsUnitRestart(unit UnitState, content string) bool {
+	return unit.Content != content || unit.NeedDaemonReload == "yes" || unit.PendingRestart
+}
+
+func (m *Manager) convergeUnit(ctx context.Context, t transport.Transport, spec config.RunnerSpec, unit UnitState, content string, busy bool, options IdleOptions) error {
+	name := spec.UnitName()
+	if unit.Exists && !needsUnitRestart(unit, content) {
+		if unit.UnitFileState != "enabled" {
+			if err := rootCommand(ctx, t, "systemctl", "enable", "--", name); err != nil {
+				return err
+			}
+		}
+		if unit.ActiveState != "active" {
+			return changeService(ctx, t, name, ServiceStart, options.Force)
+		}
+		return nil
+	}
+
+	if unit.Exists && busy && !options.WaitIdle && !options.Force {
+		_, _ = fmt.Fprintf(m.stderr(), "warning: %s/%s is busy; skipping unit update\n", t.HostName(), spec.InstanceID)
+		return nil
+	}
+	if err := m.ensureIdle(ctx, t, name, busy, options); err != nil {
+		return err
+	}
+	marker := systemd.PendingMarkerPath(spec.InstanceID)
+	if err := execRoot(ctx, t, markPendingScript, marker); err != nil {
+		return err
+	}
+	if unit.Content != content || !unit.Exists {
+		if err := writeFile(ctx, t, spec.UnitPath(), content, ""); err != nil {
+			return err
+		}
+	}
+	if err := execRoot(ctx, t, restoreUnitContextScript, spec.UnitPath()); err != nil {
+		return err
+	}
+	if err := rootCommand(ctx, t, "systemctl", "daemon-reload"); err != nil {
+		return err
+	}
+	if unit.Exists {
+		if err := rootCommand(ctx, t, "systemctl", "enable", "--", name); err != nil {
+			return err
+		}
+		if err := changeService(ctx, t, name, ServiceRestart, options.Force); err != nil {
+			return err
+		}
+	} else if err := rootCommand(ctx, t, "systemctl", "enable", "--now", "--", name); err != nil {
+		return err
+	}
+	return rootCommand(ctx, t, "rm", "-f", "--", marker)
+}
+
+func rootCommand(ctx context.Context, t transport.Transport, args ...string) error {
+	_, err := t.Exec(ctx, transport.ExecRequest{Command: args, AsRoot: true})
+	return err
+}
+
+func (m *Manager) selectTargets(hosts, only []string) ([]config.HostSpec, map[string]map[string]bool, error) {
+	selectedHosts, err := m.Config.SelectHosts(hosts)
+	if err != nil {
+		return nil, nil, err
+	}
+	instances, err := m.Config.SelectInstances(hosts, only)
+	if err != nil {
+		return nil, nil, err
+	}
+	selected := make(map[string]map[string]bool)
+	for _, spec := range instances {
+		if selected[spec.Host] == nil {
+			selected[spec.Host] = make(map[string]bool)
+		}
+		selected[spec.Host][spec.InstanceID] = true
+	}
+	if len(only) != 0 {
+		selectedHosts = slices.DeleteFunc(slices.Clone(selectedHosts), func(host config.HostSpec) bool {
+			return len(selected[host.Name]) == 0
+		})
+	}
+	return selectedHosts, selected, nil
+}
+
+func (m *Manager) report(results []RunnerSummary) error {
+	failed := 0
+	var errs []error
+	for _, result := range results {
+		target := result.Host
+		if result.InstanceID != "" {
+			target += "/" + result.InstanceID
+		}
+		if result.Err != nil {
+			failed++
+			_, err := fmt.Fprintf(m.stderr(), "%s: %v\n", target, result.Err)
+			errs = append(errs, err)
+			continue
+		}
+		if len(result.Actions) == 0 {
+			_, err := fmt.Fprintf(m.stdout(), "%s: no changes\n", target)
+			errs = append(errs, err)
+			continue
+		}
+		for _, action := range result.Actions {
+			writer := m.stdout()
+			if strings.HasPrefix(action, "warning:") {
+				writer = m.stderr()
+			}
+			_, err := fmt.Fprintf(writer, "%s: %s\n", target, action)
+			errs = append(errs, err)
+		}
+	}
+	if failed > 0 {
+		errs = append(errs, fmt.Errorf("%d target(s) failed", failed))
+	}
+	return errors.Join(errs...)
+}

@@ -1,0 +1,130 @@
+# CLI & Operations Reference
+
+## Global Flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-c, --config <path>` | `config/config.yaml` | Config file path (overrides `RUNPIPER_CONFIG`) |
+| `--host <name>` | *(all hosts)* | Limit execution to named host(s); repeatable or comma-separated |
+
+Invalid `--host` or `--only` filters that match zero targets fail immediately with a nonzero exit code.
+
+## Commands
+
+### `runpiper validate`
+
+Validates YAML locally and prints the expanded multi-host topology without making SSH or network calls.
+
+```bash
+runpiper validate [--only <id|group>]...
+```
+
+### `runpiper status`
+
+Concurrently probes all selected hosts (read-only) and prints `HOST`, `INSTANCE`, `CONFIG`, `VER`, `BUSY`, `SERVICE`, and `_WORK`.
+
+```bash
+runpiper status [--only <id|group>]...
+```
+
+- `CONFIG` states: `matched`, `drifted`, `conflict`, `unconfigured`, `broken`, `unreadable`.
+- `VER` shows `<installed>` or `<installed> (cfg <pinned>)` when an auto-updated runner differs from the pinned config version.
+- Also reports undeclared `runpiper-*.service` units (**Orphan runpiper units**) and non-runpiper units (`actions.runner.*.service`, `gh-runner-*.service`) as **Unmanaged runner services**.
+- Exits `0` when all host probes succeed (even if runners are stopped or drifted); exits nonzero on probe/transport errors.
+
+### `runpiper apply`
+
+Idempotently converges runner binaries, registrations, metadata (`.runpiper-meta.json`), `runsvc.sh`, and systemd units.
+
+```bash
+runpiper apply [flags]
+```
+
+| Flag | Description |
+| --- | --- |
+| `--only <id\|group>` | Select specific instance or group IDs (repeatable) |
+| `--dry-run` | Print planned actions (including token URLs) without prompting or mutating |
+| `--reconfigure` | Unregister and re-register already-configured runners (prompts for removal + registration tokens) |
+| `--reinstall-binary` | Re-extract the runner package even if `bin/Runner.Listener` exists |
+| `--replace` | Pass `--replace` to `config.sh` during registration |
+| `--create-users` | Create missing Linux runner users (`useradd -m -s /bin/bash`) |
+| `--tarball <path>` | Upload and use a local `actions-runner-*.tar.gz` instead of downloading |
+| `--wait-idle` | Wait for active `Runner.Worker` jobs to finish before interrupting a service |
+| `--wait-timeout <dur>` | Maximum wait time for `--wait-idle` (default `30m`) |
+| `--force` | Proceed even if a runner is busy |
+| `--token-stdin` | Read one non-interactive token from stdin (valid only when 1 distinct token is required) |
+
+For non-interactive `apply` / `remove`, you can also pass a single token via the `RUNNER_TOKEN` environment variable (`--token-stdin` takes precedence over `RUNNER_TOKEN`; both require that the operation needs only 1 distinct token).
+
+### `runpiper remove <instance_id>`
+
+Stops and deletes the managed systemd unit, unregisters the runner, and optionally deletes its directory.
+
+```bash
+runpiper remove <instance_id> [--wait-idle] [--wait-timeout 30m] [--force] [--local-only] [--purge-dir] [--dry-run] [--token-stdin]
+```
+
+- If `<instance_id>` exists on multiple hosts, pass `--host` to disambiguate.
+- **Orphan removal**: if you already removed the instance from `config/config.yaml`, `runpiper remove <instance_id> --host <host>` discovers `runner_dir` and `user` from the `# Managed by runpiper` header in `/etc/systemd/system/runpiper-<instance_id>.service`.
+- `--local-only` skips `config.sh remove` and clears local credential files (`.runner`, `.credentials`, `.credentials_rsaparams`, `.runpiper-meta.json`).
+- `--purge-dir` deletes `runner_dir` after validating safety and non-overlap with other instances and `cache_dir`.
+
+### `runpiper service <start|stop|restart>`
+
+Starts, stops, or restarts managed `runpiper-*.service` units.
+
+```bash
+runpiper service <start|stop|restart> [--only <id|group>]... [--wait-idle] [--wait-timeout 30m] [--force]
+```
+
+### `runpiper logs <instance_id>`
+
+Streams `journalctl -u runpiper-<instance_id>.service` from the target host.
+
+```bash
+runpiper logs <instance_id> [-f|--follow] [-n|--lines 100] [--since <spec>]
+```
+
+### `runpiper clean`
+
+Reclaims disk space safely. Requires at least one of `--work`, `--diag`, `--cache`, or `--all`.
+
+```bash
+runpiper clean [--only <id|group>]... [--work] [--diag] [--cache] [--all] [--diag-days 7] [--wait-idle] [--wait-timeout 30m] [--dry-run]
+```
+
+- `--work`: verifies `.runner`'s actual `workFolder` matches config; for active units, checks idle (respecting `--wait-idle`), stops the unit, confirms no residual `Runner.Worker`, clears work directory contents as the runner user, and restarts the unit.
+- `--diag`: removes `_diag/` files older than `--diag-days` (default `7`) as the runner user, skipping busy instances.
+- `--cache`: removes unreferenced tarballs in `cache_dir` (keeping pinned versions plus the newest per arch when `latest` is used), orphan `.sha256` sidecars, and stale `.part.*` files older than 24 hours.
+
+### `runpiper version`
+
+Prints the build version (`-ldflags` version on release binaries, or Go module version when installed via `go install ...@vX.Y.Z`).
+
+## Common Workflows
+
+### Scaling Up Replicas
+
+Increase `replicas` in `config/config.yaml` (e.g., `2` -> `4`) and run:
+
+```bash
+runpiper apply --host build-east
+```
+
+Existing `-01` and `-02` are skipped (`no changes`); new `-03` and `-04` share a single registration token prompt.
+
+### Applying Label or Group Changes
+
+Editing `labels`, `runner_group`, `work_folder`, `ephemeral`, or `disable_update` causes `status` and `apply` to report `drifted` without disrupting running jobs. Apply the change explicitly when ready:
+
+```bash
+runpiper apply --host build-east --only internal-build-01 --reconfigure --wait-idle
+```
+
+### Upgrading Binaries Explicitly
+
+Normal `apply` leaves existing binaries untouched (avoiding downgrade loops against runner self-updates). To replace binaries explicitly:
+
+```bash
+runpiper apply --host build-east --only internal-build --reinstall-binary --wait-idle
+```

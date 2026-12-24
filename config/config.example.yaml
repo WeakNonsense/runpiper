@@ -1,0 +1,66 @@
+# Use separate Linux users or hosts for workflows in different trust domains.
+# Jobs running as the same user can access each other's work and credentials.
+defaults:
+  base_dir: /srv/runpiper
+  # cache_dir defaults to <effective base_dir>/.cache.
+  work_folder: _work
+  arch: auto
+  runner_group: Default
+  systemd:
+    timeout_stop_sec: 5min
+
+platforms:
+  ghes:
+    host: github.corp.example
+    version: "2.338.2"
+    # Optional intranet mirror. Supply the real digest for the selected
+    # architecture and version. Use per-runner overrides for different assets.
+    # download_url: "https://artifacts.corp.example/actions/actions-runner-linux-{arch}-{version}.tar.gz"
+    # sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  github:
+    host: github.com
+    version: latest
+
+hosts:
+  build-east:
+    ssh: build-east   # An alias from ~/.ssh/config or a user@host destination.
+    user: runner_internal
+    runners:
+      - id: internal-build
+        platform: ghes
+        scope: org
+        target: example-engineering
+        name_prefix: east-linux
+        replicas: 2   # Instance IDs internal-build-01 and internal-build-02.
+        labels: [internal-linux]
+        systemd:
+          memory_max: 16G
+          cpu_quota: "400%"
+          tasks_max: "4096"
+          limit_nofile: 65536
+          # Optional existing root-owned 0600 file. Jobs can read the
+          # environment they inherit. Put only non-secret values in `env`.
+          # environment_file: /etc/runpiper/internal-build.env
+
+  build-west:
+    ssh: ops@build-west.corp.example
+    user: runner_internal
+    runners:
+      - id: internal-west
+        platform: ghes
+        scope: org
+        target: example-engineering
+        labels: [internal-linux]
+
+  local-linux:
+    local: true       # Run the CLI on this Linux system to select this host.
+    base_dir: /srv/runpiper-public
+    user: runner_public
+    runners:
+      - id: public-project
+        platform: github
+        scope: repo
+        target: example-owner/example-repo
+        name: public-linux   # Without replicas, name and dir are optional.
+        dir: /srv/runpiper-public/project
+        labels: [public-linux]
