@@ -57,6 +57,7 @@ jobs:
             exit 1
           fi
 
+          CLIFF_ARGS="--current --strip header"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             if existing_commit="$(git rev-parse -q --verify "refs/tags/${RELEASE_TAG}^{commit}" 2>/dev/null)"; then
               head_commit="$(git rev-parse HEAD)"
@@ -64,7 +65,12 @@ jobs:
                 echo "::error::Tag '${RELEASE_TAG}' already exists at ${existing_commit}, which differs from HEAD (${head_commit})."
                 exit 1
               fi
+            else
+              CLIFF_ARGS="--unreleased --tag ${RELEASE_TAG} --strip header"
             fi
+          fi
+          if [[ "${RELEASE_TAG}" != *-* ]]; then
+            CLIFF_ARGS="${CLIFF_ARGS} --tag-pattern '^v[0-9]+\\.[0-9]+\\.[0-9]+$'"
           fi
 
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
@@ -81,6 +87,7 @@ jobs:
             echo "tag=${RELEASE_TAG}"
             echo "version=${RELEASE_TAG#v}"
             echo "prerelease=${PRERELEASE}"
+            echo "cliff_args=${CLIFF_ARGS}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Set up Go
@@ -139,6 +146,47 @@ jobs:
           (cd dist && LC_ALL=C sha256sum runpiper_*.tar.gz > checksums.txt)
           cat dist/checksums.txt
 
+      - name: Generate changelog with git-cliff
+        id: cliff
+        uses: orhun/git-cliff-action@v4.9.1
+        env:
+          OUTPUT: dist/cliff-changelog.md
+        with:
+          config: cliff.toml
+          args: ${{ steps.meta.outputs.cliff_args }}
+
+      - name: Assemble release notes
+        env:
+          CLIFF_FILE: ${{ steps.cliff.outputs.changelog }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          {
+            if [ -f "${CLIFF_FILE}" ] && grep -q '[^[:space:]]' "${CLIFF_FILE}"; then
+              awk '{lines[NR]=$0; if (NF) last=NR} END {for (i=1; i<=last; i++) print lines[i]; print ""}' "${CLIFF_FILE}"
+            else
+              echo "::warning::git-cliff produced no changelog entries for ${RELEASE_TAG}." >&2
+            fi
+
+            cat <<EOF
+          ## Installation
+
+          ### \`go install\` (Go 1.26+)
+
+          \`\`\`bash
+          go install github.com/WeakNonsense/runpiper/cmd/runpiper@${RELEASE_TAG}
+          \`\`\`
+
+          ### Prebuilt Binaries (\`linux\`/\`darwin\`, \`amd64\`/\`arm64\`)
+
+          Download \`runpiper_${RELEASE_VERSION}_<os>_<arch>.tar.gz\` and \`checksums.txt\` from the assets below and verify the SHA256 digest. See [Installation & Host Setup](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/docs/installation.md) for platform commands and host prerequisites.
+          EOF
+          } > dist/release-notes.md
+
+          cat dist/release-notes.md
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -152,7 +200,7 @@ jobs:
             dist/runpiper_*.tar.gz
             dist/checksums.txt
             --title "${RELEASE_TAG}"
-            --generate-notes
+            --notes-file dist/release-notes.md
           )
           if [ "${PRERELEASE}" = "true" ]; then
             ARGS+=(--prerelease)
