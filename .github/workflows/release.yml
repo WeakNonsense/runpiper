@@ -194,7 +194,7 @@ jobs:
           ### Homebrew (macOS & Linux)
 
           \`\`\`bash
-          brew install ${GITHUB_REPOSITORY_OWNER}/tap/runpiper
+          brew install ${GITHUB_REPOSITORY_OWNER,,}/tap/runpiper
           \`\`\`
 
           ### Scoop (Windows)

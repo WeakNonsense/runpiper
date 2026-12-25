@@ -12,7 +12,7 @@
 ### Homebrew (macOS & Linux)
 
 ```bash
-brew install WeakNonsense/tap/runpiper
+brew install weaknonsense/tap/runpiper
 ```
 
 ### Scoop (Windows)
