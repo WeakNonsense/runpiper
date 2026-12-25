@@ -1,0 +1,185 @@
+name: Publish Packages
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Stable release tag (e.g. v0.0.4)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Show manifest diffs without committing or pushing'
+        required: false
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Stable release tag (e.g. v0.0.4)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Show manifest diffs without committing or pushing'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-packages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Render and Publish Manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Validate stable release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          TAG="${INPUT_TAG#"${INPUT_TAG%%[![:space:]]*}"}"
+          TAG="${TAG%"${TAG##*[![:space:]]}"}"
+          SEMVER_REGEX='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if ! [[ "${TAG}" =~ ${SEMVER_REGEX} ]]; then
+            echo '::error::Expected a stable release tag such as v0.0.4.'
+            exit 1
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${TAG#v}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Check publishing credentials
+        if: ${{ !inputs.dry_run }}
+        env:
+          HOMEBREW_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN || secrets.TAP_GITHUB_TOKEN }}
+          SCOOP_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN || secrets.TAP_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${HOMEBREW_TOKEN}" ]; then
+            echo '::error::Configure TAP_GITHUB_TOKEN or HOMEBREW_TAP_TOKEN to publish to the Homebrew tap.'
+            exit 1
+          fi
+          if [ -z "${SCOOP_TOKEN}" ]; then
+            echo '::error::Configure TAP_GITHUB_TOKEN or SCOOP_BUCKET_TOKEN to publish to the Scoop bucket.'
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      - name: Verify release and download checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          release="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isPrerelease,isDraft)"
+          if ! jq -e '.isPrerelease == false and .isDraft == false' <<< "${release}" >/dev/null; then
+            echo "::error::Release ${TAG} must be published and stable."
+            exit 1
+          fi
+
+          mkdir -p dist
+          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" -p checksums.txt -D dist --clobber
+
+      - name: Render and validate manifests
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          go run ./internal/packaging/cmd/render-manifests \
+            --version "${VERSION}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --checksums dist/checksums.txt \
+            --homebrew-out dist/homebrew/Formula/runpiper.rb \
+            --scoop-out dist/scoop/bucket/runpiper.json
+          ruby -c dist/homebrew/Formula/runpiper.rb
+          jq -e '.version == env.VERSION and (.architecture."64bit".hash | length == 64) and (.architecture.arm64.hash | length == 64)' dist/scoop/bucket/runpiper.json
+
+      # Before the first run, both external repositories need a default branch
+      # with at least one commit (for example, an initial README).
+      - name: Checkout Homebrew tap
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN || secrets.TAP_GITHUB_TOKEN || (inputs.dry_run && github.token || '') }}
+          persist-credentials: ${{ !inputs.dry_run }}
+          path: tap
+
+      - name: Checkout Scoop bucket
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/scoop-bucket
+          token: ${{ secrets.SCOOP_BUCKET_TOKEN || secrets.TAP_GITHUB_TOKEN || (inputs.dry_run && github.token || '') }}
+          persist-credentials: ${{ !inputs.dry_run }}
+          path: bucket
+
+      - name: Update Homebrew tap
+        working-directory: tap
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          target=Formula/runpiper.rb
+          mkdir -p Formula
+          cp "../dist/homebrew/${target}" "${target}"
+          changes="$(git status --porcelain -- "${target}")"
+          if [ -z "${changes}" ]; then
+            echo 'Homebrew formula is up to date.'
+          elif [ "${DRY_RUN}" = "true" ]; then
+            git add -N "${target}"
+            git --no-pager diff -- "${target}"
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add "${target}"
+            git commit -m "runpiper ${VERSION}"
+            git push origin HEAD
+          fi
+
+      - name: Update Scoop bucket
+        working-directory: bucket
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          target=bucket/runpiper.json
+          mkdir -p bucket
+          cp "../dist/scoop/${target}" "${target}"
+          changes="$(git status --porcelain -- "${target}")"
+          if [ -z "${changes}" ]; then
+            echo 'Scoop manifest is up to date.'
+          elif [ "${DRY_RUN}" = "true" ]; then
+            git add -N "${target}"
+            git --no-pager diff -- "${target}"
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add "${target}"
+            git commit -m "runpiper ${VERSION}"
+            git push origin HEAD
+          fi

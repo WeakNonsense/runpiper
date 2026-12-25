@@ -9,6 +9,19 @@
 
 ## Installation
 
+### Homebrew (macOS & Linux)
+
+```bash
+brew install WeakNonsense/tap/runpiper
+```
+
+### Scoop (Windows)
+
+```powershell
+scoop bucket add weaknonsense https://github.com/WeakNonsense/scoop-bucket
+scoop install weaknonsense/runpiper
+```
+
 ### `go install` (Go 1.26+)
 
 ```bash
@@ -52,7 +65,7 @@ make build
 
 | Document | Scope |
 | --- | --- |
-| [Installation & Host Setup](docs/installation.md) | Linux, macOS, and Windows binary installation, `go install`, source builds, SSH & `sudo` prerequisites |
+| [Installation & Host Setup](docs/installation.md) | Homebrew, Scoop, prebuilt binaries, `go install`, source builds, SSH & `sudo` prerequisites |
 | [Configuration Reference](docs/configuration.md) | `config/config.yaml` schema, inheritance, `replicas`, offline/mirror packages, validation rules |
 | [CLI & Operations Reference](docs/cli.md) | All commands, flags, exit codes, scaling, `--reconfigure`, orphan removal, and `clean` |
 | [Security & Trust Boundaries](docs/security.md) | User/host isolation, token handling, systemd ownership/recovery, and path/symlink guards |

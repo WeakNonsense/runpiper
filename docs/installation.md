@@ -4,7 +4,26 @@
 
 ## Install the CLI
 
-### Option 1: `go install` (Linux, macOS & Windows)
+### Option 1: Homebrew (macOS & Linux)
+
+```bash
+brew install WeakNonsense/tap/runpiper
+runpiper version
+```
+
+To upgrade, run `brew upgrade runpiper`.
+
+### Option 2: Scoop (Windows)
+
+```powershell
+scoop bucket add weaknonsense https://github.com/WeakNonsense/scoop-bucket
+scoop install weaknonsense/runpiper
+runpiper version
+```
+
+To upgrade, run `scoop update; scoop update runpiper`.
+
+### Option 3: `go install` (Linux, macOS & Windows)
 
 Requires Go 1.26 or newer:
 
@@ -16,7 +35,7 @@ runpiper version
 
 Add the `bin` directory under `go env GOPATH` to your `PATH` (`GOPATH/bin` on Linux and macOS, `GOPATH\bin` on Windows). If you set `GOBIN`, add that directory instead.
 
-### Option 2: Prebuilt Release Archive (Linux)
+### Option 4: Prebuilt Release Archive (Linux)
 
 Replace `VERSION` and `ARCH` (`amd64` or `arm64`) as needed:
 
@@ -34,7 +53,7 @@ sudo install -m 0755 "${PKG}/runpiper" /usr/local/bin/runpiper
 runpiper version
 ```
 
-### Option 3: Prebuilt Release Archive (macOS)
+### Option 5: Prebuilt Release Archive (macOS)
 
 Replace `VERSION` and `ARCH` (`arm64` for Apple Silicon, `amd64` for Intel):
 
@@ -52,7 +71,7 @@ sudo install -m 0755 "${PKG}/runpiper" /usr/local/bin/runpiper
 runpiper version
 ```
 
-### Option 4: Prebuilt Release Archive (Windows / PowerShell)
+### Option 6: Prebuilt Release Archive (Windows / PowerShell)
 
 Set `$version` to the release version and `$arch` to `amd64` or `arm64`.
 
@@ -78,7 +97,7 @@ Expand-Archive -LiteralPath $archive -DestinationPath .
 
 Add the extracted directory containing `runpiper.exe` to your user `PATH` to run `runpiper` from any directory.
 
-### Option 5: Build from Source
+### Option 7: Build from Source
 
 Requires Go 1.26+ and `golangci-lint` v2 (for `make check`):
 

@@ -17,7 +17,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
@@ -28,6 +28,12 @@ jobs:
     name: Build and Publish Release
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -169,6 +175,7 @@ jobs:
           CLIFF_FILE: ${{ steps.cliff.outputs.changelog }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         run: |
           set -euo pipefail
 
@@ -179,8 +186,27 @@ jobs:
               echo "::warning::git-cliff produced no changelog entries for ${RELEASE_TAG}." >&2
             fi
 
+            echo '## Installation'
+
+            if [ "${PRERELEASE}" != "true" ]; then
+              cat <<EOF
+
+          ### Homebrew (macOS & Linux)
+
+          \`\`\`bash
+          brew install ${GITHUB_REPOSITORY_OWNER}/tap/runpiper
+          \`\`\`
+
+          ### Scoop (Windows)
+
+          \`\`\`powershell
+          scoop bucket add ${GITHUB_REPOSITORY_OWNER,,} https://github.com/${GITHUB_REPOSITORY_OWNER}/scoop-bucket
+          scoop install ${GITHUB_REPOSITORY_OWNER,,}/runpiper
+          \`\`\`
+          EOF
+            fi
+
             cat <<EOF
-          ## Installation
 
           ### \`go install\` (Go 1.26+)
 
@@ -220,3 +246,13 @@ jobs:
           fi
 
           gh "${ARGS[@]}"
+
+  publish-packages:
+    name: Publish Homebrew and Scoop Manifests
+    needs: release
+    if: needs.release.outputs.prerelease != 'true'
+    uses: ./.github/workflows/publish-packages.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+      dry_run: false
+    secrets: inherit
