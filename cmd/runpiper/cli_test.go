@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1040,4 +1041,229 @@ func TestRemoveBatchAndOrphansCLI(t *testing.T) {
 	})
 	out, stderr, code = executeManaged(t, filename, fakeManager(empty), nil, "remove", "--orphans", "--host", "empty", "--local-only")
 	requireCLIResult(t, out, stderr, code, 0, "empty/old-01: clear local registration")
+}
+
+func doctorCLIFake(name string, status runner.CheckStatus, units ...string) *transport.FakeTransport {
+	return &transport.FakeTransport{
+		Name:         name,
+		Capabilities: transport.HostCapabilities{OS: "Linux", Arch: "x64", RemoteUID: 1000, RemoteUser: "deploy", CanSudo: true},
+		ExecFunc: func(_ context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
+			record := func(fields ...string) string { return strings.Join(fields, "\x00") + "\x00" }
+			version, selinux := "255", ""
+			switch status {
+			case runner.CheckFail:
+				version = ""
+			case runner.CheckWarn:
+				selinux = "restorecon missing"
+			}
+			sections := map[string]string{
+				"sys":   record(version, "", "yes", "getent", "runuser", "yes", selinux),
+				"users": "", "paths": "", "units": record(append([]string{"ok"}, units...)...),
+			}
+			args := req.Args[5:]
+			readCount := func() int {
+				var count int
+				if _, err := fmt.Sscan(args[0], &count); err != nil {
+					panic(err)
+				}
+				args = args[1:]
+				return count
+			}
+			for range readCount() {
+				sections["users"] += record("1001", "bot")
+				args = args[1:]
+			}
+			for range readCount() {
+				sections["users"] += record("exists")
+				args = args[1:]
+			}
+			for range readCount() {
+				switch args[0] {
+				case "dir":
+					sections["paths"] += record("new", "/", "", "fs 40000000 0 39000000 1% /", "")
+				default:
+					sections["paths"] += record("ok", "", "0 644", "", "")
+				}
+				args = args[3:]
+			}
+			count := readCount()
+			args = args[count:]
+			for i := 0; len(args) > 0; i++ {
+				endpoint := args[1]
+				sections[fmt.Sprintf("net.%d", i)] = record(endpoint, "0", "200", "", "head")
+				args = args[4:]
+				count := readCount()
+				args = args[2*count:]
+			}
+			return cliProbeReply(req.Args[0], sections), nil
+		},
+	}
+}
+
+func TestDoctorCLISelection(t *testing.T) {
+	filename := writeConfig(t, "topology with spaces.yaml", cliFixture)
+	zeta := doctorCLIFake("zeta", runner.CheckPass,
+		"runpiper-worker-02.service", "readable", "this unselected unit has no header", "",
+		"runpiper-old.service", "readable", "# Managed by runpiper\n# instance_id=old\n# runner_dir=/srv/actions/old\n# user=bot\n", "",
+		"actions.runner.acme.\x1b[31m.service", "unreadable", "", "ActiveState=active\nUnitFileState=enabled")
+	empty := doctorCLIFake("empty", runner.CheckPass)
+	m := fakeManager(zeta, empty)
+	out, stderr, code := executeManaged(t, filename, m, nil, "doctor", "--host", "zeta,empty", "--only", "worker-01",
+		"--json", "--skip-network", "--min-disk-warn", "0", "--min-disk-fail", "0")
+	requireCLIResult(t, out, stderr, code, 0, "\"host\": \"zeta\"", "\"preflight_failed\": 0", "\"status\": \"SKIP\"",
+		"skipped by --skip-network", "1 orphan runpiper unit(s)", "topology with spaces.yaml", "remove old --host zeta --wait-idle", "active/enabled", `\x1b[31m`)
+	for _, excluded := range []string{"worker-02", `"host": "alpha"`, `"host": "empty"`, "\x1b"} {
+		if strings.Contains(out, excluded) {
+			t.Errorf("report included %q: %s", excluded, out)
+		}
+	}
+	if calls := zeta.Calls(); len(calls) != 2 || calls[0].Method != "PreflightExec" ||
+		!strings.Contains(calls[0].Request.Args[4], "|runpiper-worker-02.service|") || len(empty.Calls()) != 0 {
+		t.Fatalf("unexpected calls: zeta=%+v empty=%+v", calls, empty.Calls())
+	}
+
+	out, stderr, code = executeManaged(t, filename, m, nil, "doctor", "--host", "empty", "--json")
+	requireCLIResult(t, out, stderr, code, 0, "\"host\": \"empty\"", "users.configured", "network.probes", "no configured runner instances")
+	out, stderr, code = executeManaged(t, filename, m, nil, "doctor", "--only", "worker", "--skip-network")
+	requireCLIResult(t, out, stderr, code, 1, "Host: zeta", "worker-02", "services.declared_conflict")
+
+	out, stderr, code = executeManaged(t, writeConfig(t, "empty.yaml", "platforms:\n  public: {host: github.com, version: latest}\nhosts:\n  empty: {local: true, runners: []}\n"), m, nil,
+		"doctor", "--json", "--host", "empty")
+	requireCLIResult(t, out, stderr, code, 0, `"id": "directories.paths"`, `"status": "SKIP"`)
+}
+
+func TestDoctorCLIExitCodes(t *testing.T) {
+	filename := writeConfig(t, "config.yaml", cliFixture)
+	for _, test := range []struct {
+		name         string
+		status       runner.CheckStatus
+		strict       bool
+		wantCode     int
+		wantError    string
+		wantFragment string
+	}{
+		{"pass", runner.CheckPass, false, 0, "", "[PASS] transport.systemd"},
+		{"warn", runner.CheckWarn, false, 0, "", "[WARN] tools.selinux"},
+		{"strict_warn", runner.CheckWarn, true, 1, "1 warning(s) with --strict", "[WARN] tools.selinux"},
+		{"fail", runner.CheckFail, false, 1, "1 failed check(s)", "[FAIL] transport.systemd"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			args := []string{"doctor", "--host", "zeta"}
+			if test.strict {
+				args = append(args, "--strict")
+			}
+			out, stderr, code := executeManaged(t, filename, fakeManager(doctorCLIFake("zeta", test.status)), nil, args...)
+			requireCLIResult(t, out, stderr, code, test.wantCode, test.wantFragment)
+			if !strings.Contains(stderr, test.wantError) || test.wantError == "" && stderr != "" {
+				t.Errorf("stderr = %q, want %q", stderr, test.wantError)
+			}
+		})
+	}
+	for _, args := range [][]string{
+		{"--host", "bogus"}, {"--host="}, {"--only", "bogus"}, {"--only="}, {"--unknown"}, {"argument"},
+		{"--min-disk-warn", "-1"}, {"--min-disk-fail", "1e3"}, {"--min-disk-warn", "1G", "--min-disk-fail", "2G"},
+	} {
+		out, stderr, code := executeManaged(t, filename, fakeManager(), nil, append([]string{"doctor"}, args...)...)
+		if code != 1 || stderr == "" || out != "" || strings.Contains(stderr, "unexpected connection") {
+			t.Errorf("%v: code=%d stdout=%q stderr=%q", args, code, out, stderr)
+		}
+	}
+	for _, args := range [][]string{
+		{"--min-disk-warn", "0", "--min-disk-fail", "2GiB"},
+		{"--min-disk-warn", "2GiB", "--min-disk-fail", "2GiB"},
+		{"--min-disk-warn", "1GiB", "--min-disk-fail", "0"},
+	} {
+		out, stderr, code := executeManaged(t, filename, fakeManager(doctorCLIFake("zeta", runner.CheckPass)), nil,
+			append([]string{"doctor", "--host", "zeta"}, args...)...)
+		requireCLIResult(t, out, stderr, code, 0, "[PASS] directories.disk")
+	}
+}
+
+func TestDoctorCLIPartialJSONAndRedaction(t *testing.T) {
+	t.Setenv("RUNNER_DOWNLOAD_TOKEN", "test-doctor-token")
+	configData := strings.Replace(cliFixture, "http://proxy.example:3128", "http://proxyuser:secret%2Fvalue@proxy.example:3128", 1)
+	filename := writeConfig(t, "config.yaml", configData)
+	failed := &transport.FakeTransport{Name: "alpha", ExecFunc: func(_ context.Context, _ transport.ExecRequest) (transport.ExecResult, error) {
+		return transport.ExecResult{}, &transport.ExecError{ExitCode: 255,
+			Stderr: "test-doctor-token proxyuser:secret%2Fvalue secret/value <failed> \x1b[31m", Stdout: "raw frame data"}
+	}}
+	for _, flags := range [][]string{{"--json"}, nil} {
+		m := fakeManager(doctorCLIFake("zeta", runner.CheckPass), failed)
+		out, stderr, code := executeManaged(t, filename, m, nil, append([]string{"doctor", "--host", "zeta", "--host", "alpha"}, flags...)...)
+		if code != 1 || !strings.Contains(stderr, "doctor found 1 failed check(s)") {
+			t.Fatalf("code=%d stdout=%s stderr=%s", code, out, stderr)
+		}
+		for _, leak := range []string{"test-doctor-token", "proxyuser", "secret%2Fvalue", "secret/value", "\x1b", "raw frame data"} {
+			if strings.Contains(out+stderr, leak) {
+				t.Errorf("output leaked %q", leak)
+			}
+		}
+		if !strings.Contains(out, "<failed>") {
+			t.Error("expected unescaped HTML characters in the report")
+		}
+		if len(flags) == 0 {
+			if !strings.Contains(out, "PREFLIGHT FAILED") || !strings.Contains(out, "[FAIL] transport.preflight") {
+				t.Errorf("text omitted failed host: %s", out)
+			}
+			continue
+		}
+		var report runner.DoctorReport
+		if err := json.Unmarshal([]byte(out), &report); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		if report.Summary.Hosts != 2 || report.Summary.PreflightFailed != 1 || report.Summary.Fail != 1 ||
+			report.Hosts[0].Host != "alpha" || report.Hosts[1].Host != "zeta" {
+			t.Fatalf("unexpected summary or host order: %+v", report)
+		}
+		bad := report.Hosts[0]
+		if bad.Error == "" || bad.RemoteUID != nil || bad.CanSudo != nil || bad.Summary.Fail != 1 ||
+			len(bad.Checks) != 1 || bad.Checks[0].ID != "transport.preflight" || bad.Checks[0].Status != runner.CheckFail {
+			t.Errorf("unexpected failed host: %+v", bad)
+		}
+		if strings.Contains(out, "\"remote_uid\": 0") || strings.Contains(out, "\"can_sudo\": false") ||
+			!strings.HasPrefix(out, "{\n  \"hosts\": [") {
+			t.Errorf("unexpected raw JSON: %s", out)
+		}
+	}
+}
+
+func TestDoctorRemoveCommandMultipleOrphans(t *testing.T) {
+	got := doctorRemoveCommand("build-east", []string{"old-01", "old-02"}, "topology.yaml")
+	const want = "runpiper -c topology.yaml remove old-01 old-02 --host build-east --wait-idle"
+	if got != want {
+		t.Errorf("doctorRemoveCommand = %q, want %q", got, want)
+	}
+}
+
+func TestDoctorRemoveCommandSpecialConfigChars(t *testing.T) {
+	for _, char := range "%!$\"`" {
+		t.Run(string(char), func(t *testing.T) {
+			configArg := "config" + string(char) + ".yaml"
+			got := doctorRemoveCommand("build-east", []string{"old-01", "old-02"}, configArg)
+			want := ""
+			if runtime.GOOS != "windows" {
+				want = "runpiper -c '" + configArg + "' remove old-01 old-02 --host build-east --wait-idle"
+			}
+			if got != want {
+				t.Errorf("doctorRemoveCommand = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestPrintDoctorMissingCapabilities(t *testing.T) {
+	zero, canSudo := 0, true
+	report := runner.DoctorReport{Hosts: []runner.HostDoctorResult{
+		{Host: "uid-only", OS: "Linux", Arch: "x64", RemoteUID: &zero, RemoteUser: "root"},
+		{Host: "sudo-only", OS: "Linux", Arch: "arm64", RemoteUser: "deploy", CanSudo: &canSudo},
+	}}
+	var out strings.Builder
+	if err := printDoctor(&out, report); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"uid=0 root, sudo=unknown", "uid=unknown deploy, sudo=yes"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("doctor output missing %q:\n%s", want, out.String())
+		}
+	}
 }

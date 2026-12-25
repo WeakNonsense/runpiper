@@ -39,7 +39,7 @@ func newRootCommand(stdout, stderr io.Writer, managerFactory func() *runner.Mana
 	cmd.SetErr(stderr)
 	cmd.PersistentFlags().StringVarP(&opts.configPath, "config", "c", "config/config.yaml", "Config file (overrides RUNPIPER_CONFIG)")
 	cmd.PersistentFlags().StringSliceVar(&opts.hosts, "host", nil, "Select host by name (repeatable)")
-	cmd.AddCommand(newValidateCommand(&opts), newStatusCommand(&opts), newApplyCommand(&opts), newRemoveCommand(&opts),
+	cmd.AddCommand(newValidateCommand(&opts), newStatusCommand(&opts), newDoctorCommand(&opts), newApplyCommand(&opts), newRemoveCommand(&opts),
 		newServiceCommand(&opts), newLogsCommand(&opts), newCleanCommand(&opts), &cobra.Command{
 			Use:   "version",
 			Short: "Print the build version",

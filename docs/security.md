@@ -41,3 +41,9 @@
 - `remove --purge-dir` re-validates protected system paths, ensures the target directory does not overlap `base_dir`, `cache_dir`, any other configured instance, or any valid orphan unit on that host, and refuses to delete symlinks.
 - `apply --diff` never prints raw `.env` file contents (emitting only a redacted summary) and sanitizes control characters, terminal escape sequences, invalid UTF-8, and binary or oversized remote content before writing to `stdout`.
 - `status --json` never emits raw `.env`, `.path`, `.runner`, or unit file contents, and omits `instance_id`, `user`, and `runner_dir` for orphan units that fail ownership metadata validation.
+
+## Host Diagnostics
+
+- `runpiper doctor` performs one read-only probe per target host. It creates no target-side files, changes no configuration or service state, and continues with the login account when passwordless sudo is unavailable.
+- HTTP probes run from the target using the download proxy/CA allowlist. For each HTTP probe, the JSON report includes `applied_env_keys` when the probe applies environment settings or unsets variables. The report redacts HTTP, HTTPS, and all-protocol proxy values and known credentials, and sanitizes terminal control characters. Environment file and systemd unit contents are excluded from the report.
+- Only hosts probing a custom `download_url` receive `RUNNER_DOWNLOAD_TOKEN`, through stdin. The remote script keeps the authorization header in memory and supplies it to `curl` over a pipe. Redirects are not followed, and `--skip-network` skips HTTP probes without sending the token.

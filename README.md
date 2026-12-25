@@ -30,13 +30,16 @@ make build
 ## Quick Start
 
 1. Copy [`config/config.example.yaml`](config/config.example.yaml) to `config/config.yaml` and edit your platforms, hosts, and runners.
-2. Validate locally and preview changes:
+2. Validate locally, check target host readiness, and preview changes:
 
    ```bash
    runpiper validate
+   runpiper doctor
    runpiper status
    runpiper apply --dry-run
    ```
+
+   `doctor` checks the target hosts without changing them. Use `--skip-network` to keep the checks on the host and skip HTTP probes.
 
 3. Deploy (you will be prompted once per target URL for a short-lived registration token):
 

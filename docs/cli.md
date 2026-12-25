@@ -33,6 +33,21 @@ runpiper status [--only <id|group>]... [--json]
 - `--json` outputs a machine-readable JSON document containing `hosts`, `instances`, `orphan_units`, and `unmanaged_units` (empty slices serialize as `[]`). On partial host probe failures, `stdout` still contains valid JSON with per-host `error` entries while `stderr` prints the error summary and the command exits nonzero.
 - Exits `0` when all host probes succeed (even if runners are stopped or drifted); exits nonzero on probe/transport errors.
 
+### `runpiper doctor`
+
+Checks Linux host readiness before applying a configuration. Each selected host is probed once, concurrently, and reported in topology order by host name. Checks cover SSH and privileges, systemd and required tools, paths and free space, runner accounts and groups, proxy/CA connectivity, and service ownership.
+
+```bash
+runpiper doctor [--only <id|group>]... [--json] [--strict] [--skip-network]
+                [--min-disk-warn 10GiB] [--min-disk-fail 2GiB]
+```
+
+- `--only` selects instances by ID or group. Orphan detection still considers every declared instance on each selected host. Hosts with `runners: []` can also be checked.
+- `--skip-network` skips HTTP probes from the target while still checking configured CA paths.
+- Disk thresholds accept bytes, binary units such as `1.5GiB` or `2G`, and decimal units such as `2GB`. Set a threshold to `0` to disable it. When both are enabled, the failure threshold must be at or below the warning threshold. When both are disabled, the report still shows free space.
+- Exit code `1` indicates a failed check or preflight. `--strict` also exits `1` on warnings. Otherwise the exit code is `0`.
+- `--json` writes the full report to stdout, including per-host errors and counts, even when a host fails preflight. A concise error summary goes to stderr.
+
 ### `runpiper apply`
 
 Idempotently converges runner binaries, registrations, metadata (`.runpiper-meta.json`), `runsvc.sh`, an empty `.env`, the configured `.path`, and systemd units.

@@ -275,7 +275,7 @@ uid=$(id -u)
 printf '%s\n' "$uid"
 id -un
 if command -v runuser >/dev/null 2>&1; then printf 'yes\n'; else printf 'no\n'; fi
-if [ "$uid" = 0 ] || { [ "$1" = true ] && sudo -n true >/dev/null 2>&1; }; then
+if [ "$uid" = 0 ] || { [ "$1" = true ] && sudo -n true </dev/null >/dev/null 2>&1; }; then
 	printf 'yes\n'
 else
 	printf 'no\n'
@@ -298,7 +298,7 @@ printf '%s\n' "$uid"
 id -un
 if command -v runuser >/dev/null 2>&1; then printf 'yes\n'; else printf 'no\n'; fi
 can_sudo=no
-if [ "$uid" = 0 ] || { [ "$allow_sudo" = true ] && sudo -n true >/dev/null 2>&1; }; then
+if [ "$uid" = 0 ] || { [ "$allow_sudo" = true ] && sudo -n true </dev/null >/dev/null 2>&1; }; then
 	can_sudo=yes
 fi
 printf '%s\n' "$can_sudo"

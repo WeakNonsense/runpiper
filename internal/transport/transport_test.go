@@ -571,6 +571,39 @@ func TestPreflightExecSingleRoundtrip(t *testing.T) {
 	}
 }
 
+func TestPreflightExecSudoProbePreservesStdin(t *testing.T) {
+	requirePOSIXShell(t)
+	bin := t.TempDir()
+	for name, script := range map[string]string{
+		"uname": "case \"$1\" in -s) printf 'Linux\\n' ;; -m) printf 'x86_64\\n' ;; esac",
+		"id":    "case \"$1\" in -u) printf '1000\\n' ;; -un) printf 'bot\\n' ;; esac",
+		"sudo": `[ "$1" = -n ] || exit 2
+shift
+if [ "$1" = true ]; then
+	while IFS= read -r line; do :; done
+	exit 0
+fi
+[ "$1" = -- ] || exit 2
+shift
+RUNPIPER_TEST_ELEVATED=yes exec "$@"`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("RUNPIPER_TEST_ELEVATED", "")
+	tr := &shellTransport{name: "test", sudo: true, run: runProcess}
+	const line = "  input with a \\ backslash  \n"
+	caps, result, err := tr.PreflightExec(t.Context(), PreflightExecRequest{
+		Script: `[ "$RUNPIPER_TEST_ELEVATED" = yes ] && IFS= read -r line && printf '%s\n' "$line"`,
+		Stdin:  strings.NewReader(line), PreferRoot: true,
+	})
+	if err != nil || !caps.CanSudo || result != (ExecResult{Stdout: line}) {
+		t.Fatalf("PreflightExec = %+v, %+v, %v", caps, result, err)
+	}
+}
+
 func preflightTestCaps(nonce string) string {
 	return "---RP-" + nonce + "-CAPS-BEGIN---\nLinux\nx86_64\n1000\nbot\nyes\nyes\n---RP-" + nonce + "-CAPS-END---\n"
 }
