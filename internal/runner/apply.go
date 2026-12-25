@@ -1,12 +1,14 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/WeakNonsense/runpiper/internal/config"
@@ -39,6 +41,10 @@ type applyPlan struct {
 	summary                                                     RunnerSummary
 }
 
+type createdUserEntry struct {
+	primaryGroup string
+}
+
 func (m *Manager) Apply(ctx context.Context, options ApplyOptions) (ApplyReport, error) {
 	if options.Upgrade && options.ReinstallBinary {
 		return ApplyReport{}, fmt.Errorf("--upgrade and --reinstall-binary are mutually exclusive")
@@ -57,7 +63,7 @@ func (m *Manager) Apply(ctx context.Context, options ApplyOptions) (ApplyReport,
 			return ApplyReport{}, fmt.Errorf("--upgrade with --tarball requires filename matching actions-runner-linux-<arch>-<version>.tar.gz")
 		}
 	}
-	inspected := m.inspectHosts(ctx, hosts, ProbeOptions{RequirePrivilege: true})
+	inspected := m.inspectHosts(ctx, hosts, ProbeOptions{RequirePrivilege: true, IncludeUsers: true})
 	defer closeHosts(inspected)
 	if local.path != "" {
 		if err := validateTarballTargets(inspected, selected, local, options.Upgrade); err != nil {
@@ -99,12 +105,14 @@ func (m *Manager) Apply(ctx context.Context, options ApplyOptions) (ApplyReport,
 			report.Summaries = append(report.Summaries, RunnerSummary{Host: host.Host.Name, Err: host.Err})
 			continue
 		}
+		verifiedTarballs := make(map[tarballCacheKey]string)
+		createdUsers := make(map[string]createdUserEntry)
 		for _, plan := range plans[i] {
 			if plan.summary.Err == nil && !options.DryRun {
 				if err := ctx.Err(); err != nil {
 					plan.summary.Err = err
 				} else {
-					plan.summary.Err = m.executeApply(ctx, host.transport, &plan, local, releaseCache, provider, len(distinct), options)
+					plan.summary.Err = m.executeApply(ctx, host.transport, &plan, local, releaseCache, verifiedTarballs, createdUsers, provider, len(distinct), options)
 				}
 			}
 			report.Summaries = append(report.Summaries, plan.summary)
@@ -241,8 +249,18 @@ func (m *Manager) planApply(ctx context.Context, host inspectedHost, p InstanceP
 	}
 	plan.stop = p.Unit.Exists && (plan.register || plan.install)
 
-	plan.group, plan.createUser, plan.summary.Err = resolveUser(ctx, host.transport, spec, options.CreateUsers)
-	if plan.summary.Err != nil {
+	user := host.Users[spec.User]
+	switch {
+	case user.Exists:
+		plan.group = cmp.Or(spec.Group, user.PrimaryGroup)
+		if plan.group == "" {
+			plan.summary.Err = fmt.Errorf("could not resolve group of %q", spec.User)
+			return plan
+		}
+	case options.CreateUsers:
+		plan.group, plan.createUser = cmp.Or(spec.Group, spec.User), true
+	default:
+		plan.summary.Err = fmt.Errorf("user %q does not exist; use --create-users", spec.User)
 		return plan
 	}
 	plan.planRunnerFiles()
@@ -371,44 +389,17 @@ func (p *applyPlan) actions(options ApplyOptions) []string {
 	return actions
 }
 
-const resolveUserScript = `set -eu
-if ! id -u -- "$1" >/dev/null 2>&1; then
-	printf 'missing\n'
-	exit 0
-fi
-if [ -n "$2" ]; then group=$2; else group=$(id -gn -- "$1"); fi
-printf 'group=%s\n' "$group"
-`
-
-func resolveUser(ctx context.Context, t transport.Transport, spec config.RunnerSpec, allowCreate bool) (string, bool, error) {
-	result, err := t.Exec(ctx, transport.ExecRequest{Script: resolveUserScript, Args: []string{spec.User, spec.Group}, AsRoot: true})
-	if err != nil {
-		return "", false, err
-	}
-	output := strings.TrimSuffix(result.Stdout, "\n")
-	if output == "missing" {
-		if allowCreate {
-			if spec.Group != "" {
-				return spec.Group, true, nil
-			}
-			return spec.User, true, nil
-		}
-		return "", false, fmt.Errorf("user %q does not exist; use --create-users", spec.User)
-	}
-	group, ok := strings.CutPrefix(output, "group=")
-	if !ok || group == "" {
-		return "", false, fmt.Errorf("could not resolve group of %q", spec.User)
-	}
-	return group, false, nil
-}
-
-const createUserScript = `set -eu
+const ensureUserScript = `set -eu
 if ! id -u -- "$1" >/dev/null 2>&1; then
 	useradd -m -s /bin/bash -- "$1"
 fi
+group=$(id -gn -- "$1")
+printf 'group=%s\n' "$group"
 `
 
-func (m *Manager) executeApply(ctx context.Context, t transport.Transport, plan *applyPlan, local localTarball, releaseCache map[releaseCacheKey]cachedRelease, provider *token.Provider, distinct int, options ApplyOptions) error {
+func (m *Manager) executeApply(ctx context.Context, t transport.Transport, plan *applyPlan, local localTarball,
+	releaseCache map[releaseCacheKey]cachedRelease, verifiedTarballs map[tarballCacheKey]string, createdUsers map[string]createdUserEntry,
+	provider *token.Provider, distinct int, options ApplyOptions) error {
 	if plan.skip || !plan.hasMutations() {
 		return nil
 	}
@@ -437,13 +428,20 @@ func (m *Manager) executeApply(ctx context.Context, t transport.Transport, plan 
 		return err
 	}
 	if plan.createUser {
-		if err := execRoot(ctx, t, createUserScript, spec.User); err != nil {
-			return err
+		entry, ok := createdUsers[spec.User]
+		if !ok {
+			res, err := t.Exec(ctx, transport.ExecRequest{Script: ensureUserScript, Args: []string{spec.User}, AsRoot: true})
+			if err != nil {
+				return err
+			}
+			group, ok := strings.CutPrefix(strings.TrimSuffix(res.Stdout, "\n"), "group=")
+			if !ok || group == "" {
+				return fmt.Errorf("could not resolve group of %q", spec.User)
+			}
+			entry = createdUserEntry{primaryGroup: group}
+			createdUsers[spec.User] = entry
 		}
-		plan.group, _, err = resolveUser(ctx, t, spec, false)
-		if err != nil {
-			return err
-		}
+		plan.group = cmp.Or(spec.Group, entry.primaryGroup)
 		plan.planRunnerFiles()
 		plan.unit, err = systemd.RenderUnit(spec, plan.group)
 		if err != nil {
@@ -483,7 +481,7 @@ func (m *Manager) executeApply(ctx context.Context, t transport.Transport, plan 
 		}
 	}
 	if plan.install {
-		tarball, err := m.ensureTarball(ctx, t, spec, local, releaseCache)
+		tarball, err := m.ensureVerifiedTarball(ctx, t, spec, local, releaseCache, verifiedTarballs)
 		if err != nil {
 			return err
 		}
@@ -494,22 +492,6 @@ func (m *Manager) executeApply(ctx context.Context, t transport.Transport, plan 
 	if plan.register {
 		if err := runnerConfig(ctx, t, spec, secret, provider.Secrets(), registrationArgs(spec, options.Replace)...); err != nil {
 			return fmt.Errorf("register runner: %w", err)
-		}
-		meta, err := MarshalDeployMeta(spec)
-		if err != nil {
-			return err
-		}
-		if err := writeFile(ctx, t, path.Join(spec.RunnerDir, MetaFilename), string(meta), spec.User); err != nil {
-			return err
-		}
-	}
-	if plan.syncRunSvc {
-		_, err := t.Exec(ctx, transport.ExecRequest{Script: syncRunSvcScript, Cwd: spec.RunnerDir, AsUser: spec.User})
-		if err != nil {
-			return err
-		}
-		if err := execRoot(ctx, t, chgrpRunnerFileScript, spec.RunnerDir, plan.group, "runsvc.sh"); err != nil {
-			return err
 		}
 	}
 	return m.convergeUnit(ctx, t, plan, options.IdleOptions)
@@ -579,47 +561,119 @@ func installRunner(ctx context.Context, t transport.Transport, spec config.Runne
 	return err
 }
 
-const syncRunSvcScript = `set -eu
-part=$(mktemp -- .runsvc.sh.part.XXXXXXXX)
-trap 'rm -f -- "$part"' EXIT
-install -m 0755 -- bin/runsvc.sh "$part"
-mv -fT -- "$part" runsvc.sh
+const atomicWriteScript = `
+part=
+trap 'if [ -n "$part" ]; then rm -f -- "$part"; fi' EXIT
+trap 'exit 1' HUP INT TERM
+replace_file() {
+	mv -fT -- "$part" "$1"
+	part=
+}
+write_file() {
+	part=$(mktemp -- "${1%/*}/.${1##*/}.part.XXXXXXXX")
+	cat > "$part"
+	chmod 0644 -- "$part"
+	replace_file "$1"
+}
 `
 
-const writeFileScript = `set -eu
-part=$(mktemp -- "${1%/*}/.${1##*/}.part.XXXXXXXX")
-trap 'rm -f -- "$part"' EXIT
-trap 'exit 1' HUP INT TERM
-cat > "$part"
-chmod 0644 -- "$part"
-mv -fT -- "$part" "$1"
+const runnerFileGuardScript = `
+check_runner_file() {
+	if [ -d "$1" ] && [ ! -L "$1" ]; then
+		printf 'runner file is a directory: %s\n' "$1" >&2
+		exit 1
+	fi
+}
 `
 
 const writeRunnerFileScript = `set -eu
-if [ -d "$1" ] && [ ! -L "$1" ]; then
-	printf 'runner file is a directory: %s\n' "$1" >&2
-	exit 1
-fi
-` + writeFileScript
-
-const chgrpRunnerFileScript = `set -eu
-if ! [ -d "$1" ] || [ -L "$1" ] || [ "$(realpath -e -- "$1")" != "$1" ]; then
-	printf 'runner directory must exist and have no symlink components: %s\n' "$1" >&2
-	exit 1
-fi
-exec chgrp --no-dereference -- "$2" "$1/$3"
+` + atomicWriteScript + runnerFileGuardScript + `
+check_runner_file "$1"
+write_file "$1"
 `
 
-func writeRunnerFile(ctx context.Context, t transport.Transport, spec config.RunnerSpec, group, name, content string) error {
+const syncRunnerFilesScript = `set -eu
+` + atomicWriteScript + runnerFileGuardScript + `
+if [ "$4" = true ]; then IFS= read -r dotpath_line; fi
+if [ "$1" = true ]; then
+	check_runner_file ./.runpiper-meta.json
+	write_file ./.runpiper-meta.json
+fi
+if [ "$2" = true ]; then
+	check_runner_file runsvc.sh
+	part=$(mktemp -- .runsvc.sh.part.XXXXXXXX)
+	install -m 0755 -- bin/runsvc.sh "$part"
+	replace_file runsvc.sh
+fi
+if [ "$3" = true ]; then
+	check_runner_file .env
+	part=$(mktemp -- .env.part.XXXXXXXX)
+	chmod 0644 -- "$part"
+	replace_file .env
+fi
+if [ "$4" = true ]; then
+	check_runner_file .path
+	part=$(mktemp -- .path.part.XXXXXXXX)
+	printf '%s\n' "$dotpath_line" > "$part"
+	chmod 0644 -- "$part"
+	replace_file .path
+fi
+`
+
+func syncRunnerFiles(ctx context.Context, t transport.Transport, plan *applyPlan, writeMeta bool) error {
+	spec := plan.spec
+	inlinePath := plan.syncDotPath && !strings.ContainsAny(spec.Path, "\r\n")
+	var input strings.Builder
+	if inlinePath {
+		input.WriteString(spec.Path)
+		input.WriteByte('\n')
+	}
+	if writeMeta {
+		meta, err := MarshalDeployMeta(spec)
+		if err != nil {
+			return err
+		}
+		input.Write(meta)
+	}
+	if writeMeta || plan.syncRunSvc || plan.syncDotEnv || inlinePath {
+		_, err := t.Exec(ctx, transport.ExecRequest{
+			Script: syncRunnerFilesScript, Cwd: spec.RunnerDir, AsUser: spec.User,
+			Args: []string{strconv.FormatBool(writeMeta), strconv.FormatBool(plan.syncRunSvc),
+				strconv.FormatBool(plan.syncDotEnv), strconv.FormatBool(inlinePath)},
+			Stdin: strings.NewReader(input.String()),
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if plan.syncDotPath && !inlinePath {
+		return writeRunnerFile(ctx, t, spec, ".path", spec.Path+"\n")
+	}
+	return nil
+}
+
+func writeRunnerFile(ctx context.Context, t transport.Transport, spec config.RunnerSpec, name, content string) error {
 	_, err := t.Exec(ctx, transport.ExecRequest{
 		Script: writeRunnerFileScript, Args: []string{path.Join(spec.RunnerDir, name)},
 		AsUser: spec.User, Stdin: strings.NewReader(content),
 	})
-	if err != nil {
-		return err
-	}
-	return execRoot(ctx, t, chgrpRunnerFileScript, spec.RunnerDir, group, name)
+	return err
 }
+
+const chgrpRunnerFilesScript = `
+chgrp_runner_files() {
+	dir=$1 group=$2
+	shift 2
+	[ "$#" -gt 0 ] || return 0
+	if ! [ -d "$dir" ] || [ -L "$dir" ] || [ "$(realpath -e -- "$dir")" != "$dir" ]; then
+		printf 'runner directory must exist and have no symlink components: %s\n' "$dir" >&2
+		exit 1
+	fi
+	for file do
+		chgrp --no-dereference -- "$group" "$dir/$file"
+	done
+}
+`
 
 const restoreUnitContextScript = `set -eu
 if command -v getenforce >/dev/null && command -v restorecon >/dev/null && [ "$(getenforce)" = Enforcing ]; then
@@ -627,17 +681,64 @@ if command -v getenforce >/dev/null && command -v restorecon >/dev/null && [ "$(
 fi
 `
 
-func writeFile(ctx context.Context, t transport.Transport, filename, content, user string) error {
-	_, err := t.Exec(ctx, transport.ExecRequest{
-		Script: writeFileScript, Args: []string{filename},
-		Stdin: strings.NewReader(content), AsRoot: user == "", AsUser: user,
-	})
-	return err
+const pendingScript = `
+mark_pending() {
+	install -d -m 0755 -- "${1%/*}"
+	install -m 0644 -- /dev/null "$1"
 }
+prepare_pending() {
+	if [ "$3" = false ] && [ "$4" = false ]; then guard_idle "$1" "$5"; fi
+	mark_pending "$2"
+}
+`
 
-const markPendingScript = `set -eu
-install -d -m 0755 -- "${1%/*}"
-install -m 0644 -- /dev/null "$1"
+const preparePendingScript = `set -eu
+` + workerScript + idleGuardScript + pendingScript + `
+prepare_pending "$@"
+`
+
+const finishUnitScript = atomicWriteScript + `
+restore_unit_context() {
+` + restoreUnitContextScript + `
+}
+finish_unit() {
+	unit=$1 unit_file=$2 marker=$3 write_unit=$4 force=$5 new_unit=$6
+	if [ "$write_unit" = true ]; then write_file "$unit_file"; fi
+	restore_unit_context "$unit_file"
+	systemctl daemon-reload
+	if [ "$new_unit" = true ]; then
+		systemctl enable --now -- "$unit"
+	else
+		systemctl enable -- "$unit"
+		if [ "$force" = false ]; then guard_idle "$unit" false; fi
+		systemctl restart -- "$unit"
+	fi
+	rm -f -- "$marker"
+}
+`
+
+const convergeUnitRootScript = `set -eu
+` + workerScript + idleGuardScript + pendingScript + finishUnitScript + `
+prepare_pending "$1" "$3" "$6" "$5" "$7"
+finish_unit "$1" "$2" "$3" "$4" "$5" false
+`
+
+const finishUnitConvergeScript = `set -eu
+` + workerScript + idleGuardScript + pendingScript + finishUnitScript + chgrpRunnerFilesScript + `
+unit=$1 unit_file=$2 marker=$3 write_unit=$4 force=$5 new_unit=$6
+shift 6
+chgrp_runner_files "$@"
+if [ "$new_unit" = true ]; then mark_pending "$marker"; fi
+finish_unit "$unit" "$unit_file" "$marker" "$write_unit" "$force" "$new_unit"
+`
+
+const ensureUnitStateScript = `set -eu
+` + chgrpRunnerFilesScript + `
+unit=$1 enable=$2 start=$3
+shift 3
+chgrp_runner_files "$@"
+if [ "$enable" = true ]; then systemctl enable -- "$unit"; fi
+if [ "$start" = true ]; then systemctl start -- "$unit"; fi
 `
 
 func needsUnitRestart(unit UnitState, content string) bool {
@@ -645,77 +746,110 @@ func needsUnitRestart(unit UnitState, content string) bool {
 }
 
 func (m *Manager) convergeUnit(ctx context.Context, t transport.Transport, plan *applyPlan, options IdleOptions) error {
-	spec, unit, busy := plan.spec, plan.probe.Unit, plan.probe.Busy
+	spec, unit := plan.spec, plan.probe.Unit
 	name := spec.UnitName()
+	writeMeta := plan.register
+	hasUserFiles := writeMeta || plan.syncRunSvc || plan.syncDotEnv || plan.syncDotPath
+	var chgrpTargets []string
+	if plan.syncRunSvc {
+		chgrpTargets = append(chgrpTargets, "runsvc.sh")
+	}
+	if plan.syncDotEnv {
+		chgrpTargets = append(chgrpTargets, ".env")
+	}
+	if plan.syncDotPath {
+		chgrpTargets = append(chgrpTargets, ".path")
+	}
+	chgrpArgs := append([]string{spec.RunnerDir, plan.group}, chgrpTargets...)
+
 	if unit.Exists && !plan.needsRuntimeRestart() {
-		if unit.UnitFileState != "enabled" {
-			if err := rootCommand(ctx, t, "systemctl", "enable", "--", name); err != nil {
+		if writeMeta || plan.syncRunSvc {
+			if err := syncRunnerFiles(ctx, t, plan, writeMeta); err != nil {
 				return err
 			}
 		}
-		if unit.ActiveState != "active" {
-			return changeService(ctx, t, name, ServiceStart, options.Force)
+		enable, start := unit.UnitFileState != "enabled", unit.ActiveState != "active"
+		if len(chgrpTargets) != 0 || enable || start {
+			return execRoot(ctx, t, ensureUnitStateScript, append([]string{name, strconv.FormatBool(enable), strconv.FormatBool(start)}, chgrpArgs...)...)
 		}
 		return nil
 	}
 
-	if unit.Exists {
-		if !plan.stop && !busy && !options.Force && (plan.syncDotEnv || plan.syncDotPath) {
-			var err error
-			busy, err = probeBusy(ctx, t, name)
-			if err != nil {
-				return err
-			}
-		}
-		if busy && !plan.stop && !options.WaitIdle && !options.Force {
-			if plan.hasUnitAction && len(plan.summary.Actions) > 0 {
-				plan.summary.Actions[len(plan.summary.Actions)-1] = "warning: runner is busy; skipping unit update"
-			} else {
-				plan.summary.Actions = append(plan.summary.Actions, "warning: runner is busy; skipping unit update")
-			}
-			plan.summary.Diff = ""
-			return nil
-		}
-		if err := m.ensureIdle(ctx, t, name, busy, options); err != nil {
-			return err
-		}
-	}
 	marker := systemd.PendingMarkerPath(spec.InstanceID)
-	if err := execRoot(ctx, t, markPendingScript, marker); err != nil {
-		return err
-	}
-	if plan.syncDotEnv {
-		if err := writeRunnerFile(ctx, t, spec, plan.group, ".env", ""); err != nil {
-			return err
-		}
-	}
-	if plan.syncDotPath {
-		if err := writeRunnerFile(ctx, t, spec, plan.group, ".path", spec.Path+"\n"); err != nil {
-			return err
-		}
-	}
-	if unit.Content != plan.unit || !unit.Exists {
-		if err := writeFile(ctx, t, spec.UnitPath(), plan.unit, ""); err != nil {
-			return err
-		}
-	}
-	if err := execRoot(ctx, t, restoreUnitContextScript, spec.UnitPath()); err != nil {
-		return err
-	}
-	if err := rootCommand(ctx, t, "systemctl", "daemon-reload"); err != nil {
-		return err
+	writeUnit := !unit.Exists || unit.Content != plan.unit
+	args := []string{name, spec.UnitPath(), marker, strconv.FormatBool(writeUnit), strconv.FormatBool(options.Force)}
+	var content string
+	if writeUnit {
+		content = plan.unit
 	}
 	if unit.Exists {
-		if err := rootCommand(ctx, t, "systemctl", "enable", "--", name); err != nil {
+		req := transport.ExecRequest{AsRoot: true}
+		if hasUserFiles {
+			req.Script = preparePendingScript
+			req.Args = []string{name, marker, strconv.FormatBool(plan.stop), strconv.FormatBool(options.Force)}
+		} else {
+			req.Script = convergeUnitRootScript
+			req.Args = append(slices.Clone(args), strconv.FormatBool(plan.stop))
+		}
+		skip, err := m.beginUnitConverge(ctx, t, plan, options, req, content)
+		if err != nil || skip || !hasUserFiles {
 			return err
 		}
-		if err := changeService(ctx, t, name, ServiceRestart, options.Force); err != nil {
-			return err
-		}
-	} else if err := rootCommand(ctx, t, "systemctl", "enable", "--now", "--", name); err != nil {
-		return err
 	}
-	return rootCommand(ctx, t, "rm", "-f", "--", marker)
+	if hasUserFiles {
+		if err := syncRunnerFiles(ctx, t, plan, writeMeta); err != nil {
+			return err
+		}
+	}
+	_, err := t.Exec(ctx, transport.ExecRequest{
+		Script: finishUnitConvergeScript, AsRoot: true, Stdin: strings.NewReader(content),
+		Args: append(append(args, strconv.FormatBool(!unit.Exists)), chgrpArgs...),
+	})
+	return err
+}
+
+// beginUnitConverge performs the pre-write busy check and retries once after
+// waiting if a job arrived after the host probe.
+func (m *Manager) beginUnitConverge(ctx context.Context, t transport.Transport, plan *applyPlan, options IdleOptions, req transport.ExecRequest, content string) (bool, error) {
+	name := plan.spec.UnitName()
+	waited := !plan.stop && !options.Force && plan.probe.Busy && options.WaitIdle
+	if waited {
+		if err := m.WaitIdle(ctx, t, name, options.WaitTimeout); err != nil {
+			return false, err
+		}
+	}
+	req.Args = append(req.Args, strconv.FormatBool(!waited))
+	if req.Script == convergeUnitRootScript {
+		req.Stdin = strings.NewReader(content)
+	}
+	res, err := t.Exec(ctx, req)
+	if err != nil || !hasLine(res.Stdout, "busy") {
+		return false, err
+	}
+	if options.WaitIdle && !waited {
+		if err := m.WaitIdle(ctx, t, name, options.WaitTimeout); err != nil {
+			return false, err
+		}
+		req.Args = append(slices.Clone(req.Args[:len(req.Args)-1]), "false")
+		if req.Script == convergeUnitRootScript {
+			req.Stdin = strings.NewReader(content)
+		}
+		_, err := t.Exec(ctx, req)
+		return false, err
+	}
+	if plan.syncRunSvc && !plan.stop {
+		plan.summary.Actions = slices.DeleteFunc(plan.summary.Actions, func(action string) bool {
+			return action == "sync runsvc.sh"
+		})
+	}
+	warning := "warning: runner is busy; skipping unit update"
+	if plan.hasUnitAction && len(plan.summary.Actions) > 0 {
+		plan.summary.Actions[len(plan.summary.Actions)-1] = warning
+	} else {
+		plan.summary.Actions = append(plan.summary.Actions, warning)
+	}
+	plan.summary.Diff = ""
+	return true, nil
 }
 
 func rootCommand(ctx context.Context, t transport.Transport, args ...string) error {

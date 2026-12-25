@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/WeakNonsense/runpiper/internal/config"
-	"github.com/WeakNonsense/runpiper/internal/systemd"
 	"github.com/WeakNonsense/runpiper/internal/transport"
 )
 
@@ -101,7 +100,7 @@ func TestRemoveBatchAndOrphans(t *testing.T) {
 		if strings.Contains(out.String(), "keep") || !strings.Contains(out.String(), "pool-01") || !strings.Contains(out.String(), "pool-02") {
 			t.Fatalf("unexpected stdout:\n%s", out)
 		}
-		if slices.Contains(execTrace(fakes[host.Name]), "rm -f -- "+other.UnitPath()+" "+systemd.PendingMarkerPath(other.InstanceID)) {
+		if slices.Contains(execTrace(fakes[host.Name]), "teardown "+other.UnitName()) {
 			t.Fatal("removed unselected instance")
 		}
 	})
@@ -288,7 +287,7 @@ func TestRemoveBatchAndOrphans(t *testing.T) {
 		if strings.Contains(out.String()+stderr.String()+results[1].Err.Error(), "top-secret-password") {
 			t.Fatalf("orphan batch probe error leaked legacy .env stdout:\nstderr=%s\nerr=%v", stderr, results[1].Err)
 		}
-		if slices.Contains(execTrace(fakes["h1"]), "rm -f -- "+o1.UnitPath()+" "+systemd.PendingMarkerPath(o1.InstanceID)) {
+		if slices.Contains(execTrace(fakes["h1"]), "teardown "+o1.UnitName()) {
 			t.Fatal("failed orphan probe should not remove orphan unit")
 		}
 
@@ -480,8 +479,8 @@ func TestApplyUpgrade(t *testing.T) {
 				return transport.ExecResult{Stdout: "hit\n"}, nil
 			case req.Script == extractRunnerScript:
 				extractedDirs = append(extractedDirs, req.Cwd)
-			case req.Script == writeFileScript && len(req.Args) == 1:
-				wroteUnits = append(wroteUnits, req.Args[0])
+			case (req.Script == convergeUnitRootScript || req.Script == finishUnitConvergeScript) && req.Args[3] == "true":
+				wroteUnits = append(wroteUnits, req.Args[1])
 			}
 			return base(ctx, req)
 		}
@@ -744,7 +743,7 @@ func TestApplyUpgrade(t *testing.T) {
 		mFail, fakeFail, outFail, errFail := fixtureSingle(t, failSpec, failFrames)
 		baseFail := fakeFail.ExecFunc
 		fakeFail.ExecFunc = func(ctx context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
-			if req.Script == writeFileScript {
+			if req.Script == convergeUnitRootScript {
 				return transport.ExecResult{}, errors.New("disk full")
 			}
 			return baseFail(ctx, req)
@@ -764,7 +763,7 @@ func TestApplyUpgrade(t *testing.T) {
 		m, fake, out, stderr := fixtureSingle(t, spec, frames)
 		base := fake.ExecFunc
 		fake.ExecFunc = func(ctx context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
-			if req.Script == checkWorkerScript {
+			if req.Script == preparePendingScript {
 				return transport.ExecResult{Stdout: "busy\n"}, nil
 			}
 			return base(ctx, req)
@@ -784,20 +783,13 @@ func TestApplyUpgrade(t *testing.T) {
 	t.Run("create-users refreshes diff with resolved group", func(t *testing.T) {
 		spec := testSpec()
 		spec.Group = ""
-		m, fake, out, stderr := fixtureSingle(t, spec, map[string]string{"i.0.state": "", "i.0.unit": ""})
+		m, fake, out, stderr := fixtureSingle(t, spec, map[string]string{"i.0.state": "", "i.0.unit": "", "users": "bot=missing"})
 		m.TokenOptions.Stdin = strings.NewReader("reg-token\n")
 		base := fake.ExecFunc
-		created := false
 		fake.ExecFunc = func(ctx context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
 			switch req.Script {
-			case resolveUserScript:
-				if !created {
-					return transport.ExecResult{Stdout: "missing\n"}, nil
-				}
+			case ensureUserScript:
 				return transport.ExecResult{Stdout: "group=runners\n"}, nil
-			case createUserScript:
-				created = true
-				return transport.ExecResult{}, nil
 			case checksumScript + checkCacheScript:
 				return transport.ExecResult{Stdout: "hit\n"}, nil
 			}

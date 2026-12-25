@@ -97,9 +97,35 @@ func fixture(t *testing.T, hosts []config.HostSpec, frames map[string]map[string
 		f.ExecFunc = func(_ context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
 			switch req.Script {
 			case probeScript:
-				return probeReply(req.Args[0], frames[host.Name]), nil
-			case resolveUserScript:
-				return transport.ExecResult{Stdout: "group=bot\n"}, nil
+				sections := maps.Clone(frames[host.Name])
+				if req.Args[5] == "true" {
+					if sections == nil {
+						sections = make(map[string]string)
+					}
+					if _, ok := sections["users"]; !ok {
+						var users strings.Builder
+						for user := range strings.SplitSeq(req.Args[6], ",") {
+							if user != "" {
+								fmt.Fprintf(&users, "%s=exists:bot\n", user)
+							}
+						}
+						sections["users"] = users.String()
+					}
+				}
+				return probeReply(req.Args[0], sections), nil
+			case teardownUnitScript:
+				return transport.ExecResult{Stdout: "unit_removed=yes\n"}, nil
+			case stopAndConfirmStoppedScript:
+				if req.Args[3] == "true" {
+					return transport.ExecResult{Stdout: "unit_stopped=yes\n"}, nil
+				}
+			case cleanCacheBatchScript:
+				sections := make(map[string]string)
+				for i := range (len(req.Args) - 3) / 3 {
+					sections[fmt.Sprintf("c.%d.out", i)] = ""
+					sections[fmt.Sprintf("c.%d.rc", i)] = "0"
+				}
+				return probeReply(req.Args[0], sections), nil
 			}
 			return transport.ExecResult{}, nil
 		}
@@ -130,14 +156,14 @@ func execTrace(f *transport.FakeTransport) []string {
 		}
 		req := call.Request
 		switch req.Script {
-		case probeScript, resolveUserScript:
+		case probeScript:
 			continue
 		case guardedServiceScript:
 			actions = append(actions, req.Args[1])
 		case checkWorkerScript:
 			actions = append(actions, "busy probe")
-		case confirmStoppedScript:
-			actions = append(actions, "confirm stopped")
+		case stopAndConfirmStoppedScript:
+			actions = append(actions, "stop and confirm")
 		case runnerConfigScript:
 			if req.Args[0] == "remove" {
 				actions = append(actions, "unregister")
@@ -150,16 +176,20 @@ func execTrace(f *transport.FakeTransport) []string {
 			actions = append(actions, "prepare runner directory")
 		case extractRunnerScript:
 			actions = append(actions, "extract")
-		case writeFileScript, writeRunnerFileScript:
+		case writeRunnerFileScript:
 			actions = append(actions, "write "+path.Base(req.Args[0]))
-		case chgrpRunnerFileScript:
-			actions = append(actions, "chgrp "+req.Args[1]+" "+path.Join(req.Args[0], req.Args[2]))
-		case syncRunSvcScript:
-			actions = append(actions, "sync runsvc")
-		case markPendingScript:
-			actions = append(actions, "mark pending")
-		case restoreUnitContextScript:
-			actions = append(actions, "restorecon")
+		case syncRunnerFilesScript:
+			actions = append(actions, "sync runner files")
+		case preparePendingScript:
+			actions = append(actions, "prepare pending")
+		case convergeUnitRootScript:
+			actions = append(actions, "converge "+req.Args[0])
+		case finishUnitConvergeScript:
+			actions = append(actions, "finish "+req.Args[0])
+		case ensureUnitStateScript:
+			actions = append(actions, "ensure "+req.Args[0])
+		case teardownUnitScript:
+			actions = append(actions, "teardown "+req.Args[0])
 		default:
 			if len(req.Command) != 0 {
 				actions = append(actions, strings.Join(req.Command, " "))
@@ -231,7 +261,7 @@ func TestInspectStates(t *testing.T) {
 				t.Fatalf("unit probe: %+v", p)
 			}
 			calls := fake.Calls()
-			if len(calls) != 3 || calls[0].RequirePrivilege || calls[1].Request.AsRoot != fake.Capabilities.CanSudo || calls[1].Request.Args[1] != "true" {
+			if len(calls) != 2 || calls[0].Method != "PreflightExec" || calls[0].RequirePrivilege || calls[0].Request.AsRoot != fake.Capabilities.CanSudo || calls[0].Request.Args[1] != "true" {
 				t.Fatalf("expected one status probe with optional sudo and work size: %+v", calls)
 			}
 		})
@@ -352,7 +382,7 @@ func TestProbeLingeringWorkers(t *testing.T) {
 				Replace(probeScript)
 			spec := testSpec()
 			nonce := probeNonce()
-			out := runScript(t, script, bin, nonce, "false", root, root, "|"+spec.UnitName()+"|", spec.InstanceID, filepath.Join(root, "runner"), spec.WorkFolder)
+			out := runScript(t, script, bin, nonce, "false", root, root, "|"+spec.UnitName()+"|", "false", "", "false", "false", spec.InstanceID, filepath.Join(root, "runner"), spec.WorkFolder, spec.User)
 			frames, err := parseSections(out, nonce)
 			if err != nil {
 				t.Fatal(err)
@@ -389,7 +419,7 @@ func TestApplyDryRunFreshAndIdempotent(t *testing.T) {
 			!strings.Contains(out.String(), "extract runner binaries") {
 			t.Fatalf("incomplete plan: %s", out)
 		}
-		if call := fake.Calls()[1]; !call.Request.AsRoot || call.Request.Args[1] != "false" || !fake.Calls()[0].RequirePrivilege {
+		if call := fake.Calls()[0]; !call.Request.AsRoot || call.Request.Args[1] != "false" || !fake.Calls()[0].RequirePrivilege {
 			t.Fatalf("apply inspected with wrong options: %+v", fake.Calls())
 		}
 	})
@@ -412,19 +442,18 @@ func TestApplyDryRunFreshAndIdempotent(t *testing.T) {
 					!maps.Equal(req.Env, spec.Env) || !slices.Equal(req.UnsetEnv, spec.UnsetEnv) {
 					t.Fatalf("registration request: %+v", req)
 				}
-			case writeRunnerFileScript:
+			case syncRunnerFilesScript:
 				body, err := io.ReadAll(req.Stdin)
-				want := map[string]string{".env": "", ".path": spec.Path + "\n"}
-				if content, ok := want[path.Base(req.Args[0])]; !ok || string(body) != content || err != nil || req.AsRoot || req.AsUser != spec.User {
-					t.Fatalf("runner file request: %+v, content=%q, err=%v", req, body, err)
+				dotPath, metadata, _ := strings.Cut(string(body), "\n")
+				meta, parseErr := decodeRunnerJSON[DeployMeta]([]byte(metadata))
+				if err != nil || parseErr != nil || meta.Scope != "repo" || dotPath != spec.Path ||
+					req.AsRoot || req.AsUser != spec.User || req.Cwd != spec.RunnerDir ||
+					!slices.Equal(req.Args, []string{"true", "true", "true", "true"}) {
+					t.Fatalf("runner file request: %+v, read error=%v, metadata error=%v", req, err, parseErr)
 				}
-			case writeFileScript:
-				if strings.HasSuffix(req.Args[0], MetaFilename) {
-					buf, err := io.ReadAll(req.Stdin)
-					meta, parseErr := decodeRunnerJSON[DeployMeta](buf)
-					if err != nil || parseErr != nil || meta.Scope != "repo" || req.AsUser != spec.User || req.AsRoot {
-						t.Fatalf("metadata write: %+v, %v, %v", req, err, parseErr)
-					}
+			case finishUnitConvergeScript:
+				if !req.AsRoot || !slices.Equal(req.Args[6:], []string{spec.RunnerDir, "bot", "runsvc.sh", ".env", ".path"}) {
+					t.Fatalf("unexpected files selected for chgrp: %v", req.Args)
 				}
 			}
 			return base(ctx, req)
@@ -433,10 +462,7 @@ func TestApplyDryRunFreshAndIdempotent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		expectTrace(t, fake, "check cache", "prepare runner directory", "extract", "register", "write "+MetaFilename, "sync runsvc",
-			"chgrp bot /mnt/runner/alpha/runsvc.sh", "mark pending", "write .env", "chgrp bot /mnt/runner/alpha/.env",
-			"write .path", "chgrp bot /mnt/runner/alpha/.path", "write "+spec.UnitName(), "restorecon",
-			"systemctl daemon-reload", "systemctl enable --now -- "+spec.UnitName(), "rm -f -- "+systemd.PendingMarkerPath(spec.InstanceID))
+		expectTrace(t, fake, "check cache", "prepare runner directory", "extract", "register", "sync runner files", "finish "+spec.UnitName())
 	})
 	t.Run("idempotent and auto updates", func(t *testing.T) {
 		m, fake, _, _ := fixtureSingle(t, spec, configuredFrames(t, spec, ""))
@@ -481,20 +507,17 @@ func TestApplyCrashRecovery(t *testing.T) {
 				m, fake, _, _ := fixtureSingle(t, spec, configuredFrames(t, spec, extra))
 				base := fake.ExecFunc
 				fake.ExecFunc = func(ctx context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
-					if req.Script == guardedServiceScript && req.Args[1] == "restart" && fail {
+					if req.Script == convergeUnitRootScript && fail {
 						return transport.ExecResult{}, errors.New("restart failed")
 					}
 					return base(ctx, req)
 				}
 				_, err := m.Apply(t.Context(), ApplyOptions{})
-				want := []string{"mark pending", "restorecon", "systemctl daemon-reload", "systemctl enable -- " + spec.UnitName(), "restart"}
-				if !fail {
-					want = append(want, "rm -f -- "+systemd.PendingMarkerPath(spec.InstanceID))
-				}
+
 				if (err != nil) != fail {
 					t.Fatalf("restart result: %v", err)
 				}
-				expectTrace(t, fake, want...)
+				expectTrace(t, fake, "converge "+spec.UnitName())
 			}
 		})
 	}
@@ -530,6 +553,11 @@ func TestApplyReconfigureOrderAndFailure(t *testing.T) {
 				switch req.Script {
 				case guardedServiceScript:
 					order = append(order, req.Args[1])
+				case finishUnitConvergeScript:
+					if req.Args[5] != "false" {
+						t.Fatal("reconfiguration should restart the existing unit")
+					}
+					order = append(order, "restart")
 				case runnerConfigScript:
 					if req.Args[0] == "remove" {
 						checkSecret(t, req, "removal-secret")
@@ -617,24 +645,24 @@ func TestApplyCreateUsers(t *testing.T) {
 	spec.Path = "/usr/bin:/bin"
 	for _, create := range []bool{false, true} {
 		frames := configuredFrames(t, spec, "")
+		frames["users"] = "bot=missing"
 		m, fake, _, _ := fixtureSingle(t, spec, frames)
 		base := fake.ExecFunc
 		var created bool
+		var finished int
 		fake.ExecFunc = func(ctx context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
-			if req.Script == resolveUserScript && !created {
-				return transport.ExecResult{Stdout: "missing\n"}, nil
-			}
-			if req.Script == resolveUserScript {
-				return transport.ExecResult{Stdout: "group=actual-group\n"}, nil
-			}
-			if req.Script == createUserScript {
+			switch req.Script {
+			case ensureUserScript:
 				if !req.AsRoot || !slices.Equal(req.Args, []string{spec.User}) {
 					t.Fatalf("unexpected user creation request: %+v", req)
 				}
 				created = true
-			}
-			if req.Script == checkWorkerScript {
-				return transport.ExecResult{Stdout: "idle\n"}, nil
+				return transport.ExecResult{Stdout: "group=actual-group\n"}, nil
+			case finishUnitConvergeScript:
+				finished++
+				if !slices.Equal(req.Args[6:], []string{spec.RunnerDir, "actual-group", "runsvc.sh", ".env", ".path"}) {
+					t.Fatalf("runner files did not receive the resolved group: %q", req.Args)
+				}
 			}
 			return base(ctx, req)
 		}
@@ -642,13 +670,8 @@ func TestApplyCreateUsers(t *testing.T) {
 		if (err == nil) != create || created != create {
 			t.Fatalf("create users=%t: created=%t, err=%v", create, created, err)
 		}
-		if create {
-			trace := execTrace(fake)
-			for _, file := range []string{"runsvc.sh", ".env", ".path"} {
-				if !slices.Contains(trace, "chgrp actual-group "+spec.RunnerDir+"/"+file) {
-					t.Errorf("runner file %s did not receive the resolved group: %q", file, trace)
-				}
-			}
+		if create && finished != 1 {
+			t.Fatalf("finish unit convergence ran %d times, want 1", finished)
 		}
 	}
 }
@@ -668,7 +691,8 @@ hosts:
 	if err != nil {
 		t.Fatal(err)
 	}
-	frames := map[string]string{"i.0.state": "", "i.0.unit": "", "i.1.state": "", "i.1.unit": ""}
+	frames := map[string]string{"i.0.state": "", "i.0.unit": "", "i.1.state": "", "i.1.unit": "", "users": "shared=missing"}
+	cfg.Hosts[0].Instances[0].Group = "custom"
 	m, fakes, _, stderr := fixture(t, cfg.Hosts, map[string]map[string]string{"a": frames})
 	m.TokenOptions.Stdin = strings.NewReader("registration-token\n")
 	root := t.TempDir()
@@ -676,7 +700,7 @@ hosts:
 	account := filepath.Join(root, "account")
 	writeTestFile(t, filepath.Join(bin, "id"), `#!/bin/sh
 [ "$2" = -- ] && [ "$3" = shared ] && [ -f "$TEST_ACCOUNT" ] || exit 1
-case "$1" in -u) printf '1000\n';; -gn) printf 'shared\n';; *) exit 1;; esac
+case "$1" in -u) printf '1000\n';; -gn) printf 'actual-primary\n';; *) exit 1;; esac
 `, 0o755)
 	writeTestFile(t, filepath.Join(bin, "useradd"), `#!/bin/sh
 [ "$*" = '-m -s /bin/bash -- shared' ] || exit 2
@@ -689,28 +713,38 @@ printf '%s\n' created > "$TEST_ACCOUNT"
 	var registered []string
 	fake.ExecFunc = func(ctx context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
 		switch req.Script {
-		case createUserScript, resolveUserScript:
-			if req.Script == createUserScript {
-				createRequests++
-			}
+		case ensureUserScript:
+			createRequests++
 			out, err := scriptOutput(t, "export TEST_ACCOUNT=$1\nshift\n"+req.Script, bin, append([]string{account}, req.Args...)...)
 			return transport.ExecResult{Stdout: out}, err
 		case checksumScript + checkCacheScript:
 			return transport.ExecResult{Stdout: "hit\n"}, nil
+		case finishUnitConvergeScript:
+			group := "actual-primary"
+			if req.Args[0] == cfg.Hosts[0].Instances[0].UnitName() {
+				group = "custom"
+			}
+			content, err := io.ReadAll(req.Stdin)
+			if err != nil || !strings.Contains(string(content), "\nGroup="+group+"\n") || req.Args[7] != group {
+				t.Fatalf("unit or runner files used the wrong group: %v, read error %v", req.Args, err)
+			}
 		case runnerConfigScript:
 			checkSecret(t, req, "registration-token")
 			registered = append(registered, req.Cwd)
 		}
 		return base(ctx, req)
 	}
-	report, err := m.Apply(t.Context(), ApplyOptions{CreateUsers: true, TokenStdin: true})
+	report, err := m.Apply(t.Context(), ApplyOptions{CreateUsers: true, TokenStdin: true, Diff: true})
 	results := report.Summaries
-	if err != nil || len(results) != 2 || createRequests != 2 ||
+	if err != nil || len(results) != 2 || createRequests != 1 ||
 		!slices.Equal(registered, []string{"/srv/runners/worker-01", "/srv/runners/worker-02"}) {
 		t.Fatalf("apply results=%+v, error=%v, create requests=%d, registrations=%q, stderr=%s", results, err, createRequests, registered, stderr)
 	}
+	if !strings.Contains(results[0].Diff, "+Group=custom\n") || !strings.Contains(results[1].Diff, "+Group=actual-primary\n") {
+		t.Fatalf("unit diffs did not show the resolved groups: %q, %q", results[0].Diff, results[1].Diff)
+	}
 	for _, spec := range cfg.Hosts[0].Instances {
-		if !slices.Contains(execTrace(fake), "systemctl enable --now -- "+spec.UnitName()) {
+		if !slices.Contains(execTrace(fake), "finish "+spec.UnitName()) {
 			t.Errorf("unit %s was not enabled and started", spec.UnitName())
 		}
 	}
@@ -1030,11 +1064,8 @@ func TestRemoveConfiguredAndOrphan(t *testing.T) {
 				t.Fatalf("expected summary output on success, got %q", out.String())
 			}
 			trace := execTrace(fake)
-			stop := slices.Index(trace, "stop")
-			disable := slices.Index(trace, "systemctl disable -- "+spec.UnitName())
-			reload := slices.Index(trace, "systemctl daemon-reload")
-			remove := slices.Index(trace, "rm -f -- "+spec.UnitPath()+" "+systemd.PendingMarkerPath(spec.InstanceID))
-			if stop < 0 || stop >= disable || disable >= remove || remove >= reload || reload >= len(trace)-1 {
+			teardown := slices.Index(trace, "teardown "+spec.UnitName())
+			if teardown < 0 || teardown >= len(trace)-1 {
 				t.Fatalf("wrong service removal order: %q", trace)
 			}
 		})
@@ -1144,8 +1175,8 @@ func TestCleanWorkStateAndOrdering(t *testing.T) {
 			base := fake.ExecFunc
 			fake.ExecFunc = func(ctx context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
 				switch {
-				case req.Script == confirmStoppedScript && scenario == "residual worker":
-					return transport.ExecResult{}, errors.New("still has Runner.Worker")
+				case req.Script == stopAndConfirmStoppedScript && scenario == "residual worker":
+					return transport.ExecResult{Stdout: "unit_stopped=yes\n"}, errors.New("still has Runner.Worker")
 				case strings.HasPrefix(req.Script, cleanGuard):
 					if req.AsRoot || req.AsUser != spec.User || !slices.Equal(req.Args, []string{spec.RunnerDir, workPath(spec)}) {
 						t.Fatalf("work cleanup used wrong user or path: %+v", req)
@@ -1167,11 +1198,11 @@ func TestCleanWorkStateAndOrdering(t *testing.T) {
 			work := cleanGuard + `exec find -P "$2" -mindepth 1 -delete`
 			switch scenario {
 			case "active", "symlink":
-				expectTrace(t, fake, "stop", "confirm stopped", work, "systemctl start -- "+spec.UnitName())
+				expectTrace(t, fake, "stop and confirm", work, "systemctl start -- "+spec.UnitName())
 			case "inactive":
-				expectTrace(t, fake, "confirm stopped", work)
+				expectTrace(t, fake, "stop and confirm", work)
 			case "residual worker":
-				expectTrace(t, fake, "stop", "confirm stopped", "systemctl start -- "+spec.UnitName())
+				expectTrace(t, fake, "stop and confirm", "systemctl start -- "+spec.UnitName())
 			default:
 				expectTrace(t, fake)
 			}
@@ -1210,16 +1241,13 @@ func TestCleanWaitIdleContinuesToDiag(t *testing.T) {
 				t.Fatalf("clean error=%v, stderr=%s", err, stderr)
 			}
 			want := []string{"busy probe", "busy probe"}
-			if tc.state == "active" {
-				want = append(want, "stop")
-			}
-			want = append(want, "confirm stopped", cleanGuard+`exec find -P "$2" -mindepth 1 -delete`)
+			want = append(want, "stop and confirm", cleanGuard+`exec find -P "$2" -mindepth 1 -delete`)
 			if tc.state == "active" {
 				want = append(want, "systemctl start -- "+spec.UnitName())
 			}
 			want = append(want, cleanGuard+`exec find -P "$2" -type f -mtime "+$3" -delete`)
 			if tc.all {
-				want = append(want, cleanCacheScript)
+				want = append(want, cleanCacheBatchScript)
 			}
 			expectTrace(t, fake, want...)
 		})
@@ -1244,8 +1272,8 @@ func TestCleanDiagAndCacheSelections(t *testing.T) {
 		var visited []string
 		fake.ExecFunc = func(ctx context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
 			switch {
-			case req.Script == cleanCacheScript:
-				if !req.AsRoot || req.Args[0] != spec.CacheDir || req.Args[2] != tarballName("x64", spec.Version) || req.Args[3] != "x64" {
+			case req.Script == cleanCacheBatchScript:
+				if !req.AsRoot || req.Args[3] != spec.CacheDir || req.Args[4] != tarballName("x64", spec.Version) || req.Args[5] != "x64" {
 					t.Fatalf("incorrect cache retention plan: %+v", req)
 				}
 				visited = append(visited, "cache")
@@ -1284,16 +1312,20 @@ func TestCleanHostAndInstanceCaches(t *testing.T) {
 		empty.Name: {empty.CacheDir},
 	} {
 		var caches []string
-		for _, call := range fakes[name].Calls() {
-			if call.Request.Script == cleanCacheScript {
-				caches = append(caches, call.Request.Args[0])
-				var pinned string
-				if call.Request.Args[0] == host.Instances[0].CacheDir {
-					pinned = tarballName("x64", spec.Version)
-				}
-				if !call.Request.AsRoot || call.Request.Args[2] != pinned || call.Request.Args[4] != "true" {
-					t.Errorf("unexpected cache cleanup request: %+v", call.Request.Args)
-				}
+		calls := fakes[name].Calls()
+		if len(calls) != 3 || calls[1].Request.Script != cleanCacheBatchScript {
+			t.Fatalf("expected one cleanup call after the probe, got %d total calls", len(calls))
+		}
+		req := calls[1].Request
+		for i := 3; i < len(req.Args); i += 3 {
+			cache := req.Args[i]
+			caches = append(caches, cache)
+			var pinned string
+			if cache == host.Instances[0].CacheDir {
+				pinned = tarballName("x64", spec.Version)
+			}
+			if !req.AsRoot || req.Args[i+1] != pinned || req.Args[2] != "true" {
+				t.Errorf("unexpected cache cleanup request: %+v", req.Args)
 			}
 		}
 		if !slices.Equal(caches, want) {
@@ -1332,7 +1364,7 @@ func TestProbeShellRoundTrip(t *testing.T) {
 	writeTestFile(t, filepath.Join(bin, "du"), "#!/bin/sh\nprintf ' \\t42M\\t%s\\n' \"$3\"\n", 0o755)
 	for _, sizes := range []string{"true", "false"} {
 		nonce := probeNonce()
-		out := runScript(t, probeScript, bin, nonce, sizes, units, pending, "|"+spec.UnitName()+"|", spec.InstanceID, dir, spec.WorkFolder)
+		out := runScript(t, probeScript, bin, nonce, sizes, units, pending, "|"+spec.UnitName()+"|", "false", "", "false", "false", spec.InstanceID, dir, spec.WorkFolder, spec.User)
 		frames, err := parseSections(out, nonce)
 		if err != nil {
 			t.Fatalf("parse shell frames: %v, %s", err, out)

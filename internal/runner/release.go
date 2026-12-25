@@ -268,6 +268,35 @@ type localTarball struct {
 	path, base, digest, version string
 }
 
+type tarballCacheKey struct {
+	cacheDir, arch, version, downloadURL, sha256, localDigest, localBase string
+}
+
+func (m *Manager) ensureVerifiedTarball(ctx context.Context, t transport.Transport, spec config.RunnerSpec, local localTarball,
+	releases map[releaseCacheKey]cachedRelease, verified map[tarballCacheKey]string) (string, error) {
+	key := tarballCacheKey{spec.CacheDir, spec.Arch, spec.Version, spec.DownloadURL, strings.ToLower(spec.SHA256), local.digest, local.base}
+	if dest, ok := verified[key]; ok {
+		return dest, nil
+	}
+	// A different source or digest can overwrite the same cache filename.
+	// Invalidate it before acquisition, which can fail after replacing it.
+	base := local.base
+	if local.path == "" && spec.Version != "latest" {
+		base = tarballName(spec.Arch, spec.Version)
+	}
+	for other, dest := range verified {
+		if (base != "" && dest == path.Join(spec.CacheDir, base)) ||
+			(base == "" && other.cacheDir == spec.CacheDir && other.arch == spec.Arch) {
+			delete(verified, other)
+		}
+	}
+	dest, err := m.ensureTarball(ctx, t, spec, local, releases)
+	if err == nil {
+		verified[key] = dest
+	}
+	return dest, err
+}
+
 func readLocalTarball(filename string) (localTarball, error) {
 	file, err := os.Open(filename)
 	if err != nil {

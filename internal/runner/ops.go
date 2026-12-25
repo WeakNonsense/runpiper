@@ -16,6 +16,34 @@ import (
 	"github.com/WeakNonsense/runpiper/internal/transport"
 )
 
+const idleGuardScript = `
+guard_idle_workers() {
+	rc=0
+	worker_busy "/system.slice/$1" || rc=$?
+	case "$rc" in
+		0)
+			if [ "$2" = true ]; then printf 'busy\n'; exit 0; fi
+			printf '%s is busy with Runner.Worker\n' "$1" >&2
+			exit 1 ;;
+		1) ;;
+		*) printf 'cannot check Runner.Worker for %s\n' "$1" >&2; exit 1 ;;
+	esac
+}
+guard_idle() {
+	unit_properties "$1" || exit 1
+	guard_idle_workers "$@"
+}
+`
+
+func hasLine(output, line string) bool {
+	for got := range strings.SplitSeq(output, "\n") {
+		if got == line {
+			return true
+		}
+	}
+	return false
+}
+
 const checkWorkerScript = workerScript + `
 unit_properties "$1" || exit 1
 rc=0
@@ -91,15 +119,9 @@ func sleepWithContext(ctx context.Context, duration time.Duration) error {
 	}
 }
 
-const guardedServiceScript = workerScript + `
-unit_properties "$1" || exit 1
-rc=0
-worker_busy "/system.slice/$1" || rc=$?
-case "$rc" in
-	0) printf '%s is busy with Runner.Worker\n' "$1" >&2; exit 1 ;;
-	1) exec systemctl "$2" -- "$1" ;;
-	*) printf 'cannot check Runner.Worker for %s\n' "$1" >&2; exit 1 ;;
-esac
+const guardedServiceScript = workerScript + idleGuardScript + `
+guard_idle "$1" false
+exec systemctl "$2" -- "$1"
 `
 
 func changeService(ctx context.Context, t transport.Transport, unit string, action ServiceAction, force bool) error {
@@ -203,14 +225,24 @@ if ! [ -d "$2" ] || [ -L "$2" ] || [ "$(realpath -e -- "$2")" != "$2" ]; then
 fi
 `
 
-const confirmStoppedScript = workerScript + `
+const stopAndConfirmStoppedScript = `set -eu
+` + workerScript + idleGuardScript + `
+pre_cg=$2 pre_pid=$3
+if [ "$4" = true ]; then
+	unit_properties "$1" || exit 1
+	pre_cg=${cg:-$pre_cg}
+	case "${pid:-0}" in ''|0) ;; *) pre_pid=$pid ;; esac
+	guard_idle_workers "$1" false
+	systemctl stop -- "$1"
+	printf 'unit_stopped=yes\n'
+fi
 unit_properties "$1" || exit 1
 case "$active" in inactive|failed) ;; *)
 	printf '%s is still running (%s)\n' "$1" "$active" >&2
 	exit 1 ;;
 esac
 rc=0
-worker_busy "${2:-/system.slice/$1}" "$3" || rc=$?
+worker_busy "${pre_cg:-/system.slice/$1}" "$pre_pid" || rc=$?
 case "$rc" in
 	0) printf '%s still has Runner.Worker\n' "$1" >&2; exit 1 ;;
 	1) exit 0 ;;
@@ -235,10 +267,11 @@ func (m *Manager) cleanWork(ctx context.Context, t transport.Transport, p Instan
 	if err := m.ensureIdle(ctx, t, name, p.Busy, idle); err != nil {
 		return err
 	}
-	if p.Unit.ActiveState == "active" {
-		if err := changeService(ctx, t, name, ServiceStop, false); err != nil {
-			return err
-		}
+	res, err := t.Exec(ctx, transport.ExecRequest{
+		Script: stopAndConfirmStoppedScript, AsRoot: true,
+		Args: []string{name, p.Unit.ControlGroup, strconv.Itoa(p.Unit.MainPID), strconv.FormatBool(p.Unit.ActiveState == "active")},
+	})
+	if p.Unit.ActiveState == "active" && hasLine(res.Stdout, "unit_stopped=yes") {
 		defer func() {
 			restore, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 			defer cancel()
@@ -247,7 +280,7 @@ func (m *Manager) cleanWork(ctx context.Context, t transport.Transport, p Instan
 			}
 		}()
 	}
-	if err := execRoot(ctx, t, confirmStoppedScript, name, p.Unit.ControlGroup, strconv.Itoa(p.Unit.MainPID)); err != nil {
+	if err != nil {
 		return err
 	}
 	_, err = t.Exec(ctx, transport.ExecRequest{
@@ -347,29 +380,81 @@ func cleanCaches(ctx context.Context, host inspectedHost, selected map[string]bo
 			refs.pinned[tarballName(spec.Arch, spec.Version)] = true
 		}
 	}
-	var results []RunnerSummary
-	for _, cache := range slices.Sorted(maps.Keys(caches)) {
+	dirs := slices.Sorted(maps.Keys(caches))
+	results := make([]RunnerSummary, len(dirs))
+	nonce := probeNonce()
+	args := []string{nonce, tarballPattern.String(), strconv.FormatBool(dryRun)}
+	var batch []int
+	for i, cache := range dirs {
+		results[i].Host = host.Host.Name
 		if cache == "/" {
-			results = append(results, RunnerSummary{Host: host.Host.Name, Err: fmt.Errorf("refusing to clean cache_dir %q", cache)})
+			results[i].Err = fmt.Errorf("refusing to clean cache_dir %q", cache)
 			continue
 		}
 		refs := caches[cache]
-		args := []string{cache, tarballPattern.String(), strings.Join(slices.Sorted(maps.Keys(refs.pinned)), "|"),
-			strings.Join(slices.Sorted(maps.Keys(refs.latest)), "|"), strconv.FormatBool(dryRun)}
-		result, err := host.transport.Exec(ctx, transport.ExecRequest{Script: cleanCacheScript, Args: args, AsRoot: true})
-		summary := RunnerSummary{Host: host.Host.Name, Err: err}
-		if changes := strings.TrimSuffix(result.Stdout, "\n"); changes != "" {
-			summary.Actions = strings.Split(changes, "\n")
+		args = append(args, cache, strings.Join(slices.Sorted(maps.Keys(refs.pinned)), "|"),
+			strings.Join(slices.Sorted(maps.Keys(refs.latest)), "|"))
+		batch = append(batch, i)
+	}
+	if len(batch) == 0 {
+		return results
+	}
+	res, err := host.transport.Exec(ctx, transport.ExecRequest{Script: cleanCacheBatchScript, Args: args, AsRoot: true})
+	var sections map[string]string
+	if err == nil {
+		sections, err = parseSections(res.Stdout, nonce)
+	}
+	for i, resultIdx := range batch {
+		summary := &results[resultIdx]
+		if err != nil {
+			summary.Err = err
+			continue
 		}
-		results = append(results, summary)
+		tag := "c." + strconv.Itoa(i)
+		output, ok := sections[tag+".out"]
+		code, parseErr := strconv.Atoi(strings.TrimSpace(sections[tag+".rc"]))
+		switch {
+		case !ok || parseErr != nil:
+			summary.Err = fmt.Errorf("incomplete cleanup result for cache_dir %q", dirs[resultIdx])
+		case code != 0:
+			summary.Err = &transport.ExecError{Command: "clean cache_dir " + transport.ShellQuote(dirs[resultIdx]),
+				ExitCode: code, Stderr: output}
+		case strings.TrimSuffix(output, "\n") != "":
+			summary.Actions = strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+		}
 	}
 	return results
 }
 
+const cleanCacheBatchScript = frameHelpers + `
+nonce=$1 pattern=$2 dry_run=$3
+shift 3
+index=0
+while [ "$#" -gt 0 ]; do
+	begin "c.$index.out"
+	(
+		set -- "$1" "$pattern" "$2" "$3" "$dry_run"
+` + cleanCacheScript + `
+	) 2>&1
+	rc=$?
+	end "c.$index.out"
+	begin "c.$index.rc"
+	printf '%s' "$rc"
+	end "c.$index.rc"
+	index=$((index + 1))
+	shift 3
+done
+begin done
+end done
+`
+
 const cleanCacheScript = `set -eu
 dir=$1 pattern=$2 pinned=$3 latest=$4 dry_run=$5
 if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then exit 0; fi
-[ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(realpath -e -- "$dir")" = "$dir" ]
+if ! [ -d "$dir" ] || [ -L "$dir" ] || [ "$(realpath -e -- "$dir")" != "$dir" ]; then
+	printf 'invalid or symlinked cache directory: %s\n' "$dir" >&2
+	exit 1
+fi
 cd -- "$dir"
 remove() {
 	printf 'remove %s/%s\n' "$dir" "$1"

@@ -141,15 +141,19 @@ func orphanProbeBatch(ctx context.Context, t transport.Transport, host config.Ho
 		if _, ok := sections[tag+".state"]; !ok {
 			return nil, fmt.Errorf("probe omitted orphan %s", unit.UnitName)
 		}
-		spec := config.RunnerSpec{
-			Host: host.Name, InstanceID: unit.Metadata.InstanceID, RunnerDir: unit.Metadata.RunnerDir, User: unit.Metadata.User,
-		}
-		p := parseInstance(spec, sections, tag)
-		p.Unit = UnitState{Exists: true, ActiveState: unit.ActiveState, UnitFileState: unit.UnitFileState, Content: unit.content}
-		p.Busy = unit.Busy
-		probes[i] = p
+		probes[i] = parseOrphanInstance(host, unit, sections, tag)
 	}
 	return probes, nil
+}
+
+func parseOrphanInstance(host config.HostSpec, unit OrphanUnit, sections map[string]string, tag string) InstanceProbe {
+	spec := config.RunnerSpec{
+		Host: host.Name, InstanceID: unit.Metadata.InstanceID, RunnerDir: unit.Metadata.RunnerDir, User: unit.Metadata.User,
+	}
+	p := parseInstance(spec, sections, tag)
+	p.Unit = UnitState{Exists: true, ActiveState: unit.ActiveState, UnitFileState: unit.UnitFileState, Content: unit.content}
+	p.Busy = unit.Busy
+	return p
 }
 
 type removeTarget struct {
@@ -214,7 +218,13 @@ func (m *Manager) Remove(ctx context.Context, options RemoveOptions) ([]RunnerSu
 		}
 	}
 
-	inspected := m.inspectHosts(ctx, hosts, ProbeOptions{RequirePrivilege: true})
+	includeOrphans := options.Orphans
+	for _, targets := range perHostTargets {
+		includeOrphans = includeOrphans || slices.ContainsFunc(targets, func(target removeTarget) bool { return !target.configured })
+	}
+	inspected := m.inspectHosts(ctx, hosts, ProbeOptions{
+		RequirePrivilege: true, IncludeOrphanDirs: includeOrphans, IncludePurgeCheck: options.PurgeDir,
+	})
 	defer closeHosts(inspected)
 
 	plans := make([][]removePlan, len(inspected))
@@ -326,6 +336,7 @@ func (m *Manager) planHostRemove(ctx context.Context, host inspectedHost, target
 	// Collect any unconfigured positional IDs to probe in a single batch.
 	var orphanUnits []OrphanUnit
 	orphanIndex := make(map[string]int)
+	inlineProbes := make(map[string]*InstanceProbe)
 	orphanLookupErr := make(map[string]error)
 	for _, target := range targets {
 		if target.configured {
@@ -334,6 +345,10 @@ func (m *Manager) planHostRemove(ctx context.Context, host inspectedHost, target
 		unit, err := findOrphan(host.HostProbe, target.id)
 		if err != nil {
 			orphanLookupErr[target.id] = err
+			continue
+		}
+		if unit.Probe != nil {
+			inlineProbes[target.id] = unit.Probe
 			continue
 		}
 		orphanIndex[target.id] = len(orphanUnits)
@@ -361,6 +376,10 @@ func (m *Manager) planHostRemove(ctx context.Context, host inspectedHost, target
 		}
 		if err := orphanLookupErr[target.id]; err != nil {
 			plans = append(plans, removePlan{summary: RunnerSummary{Host: host.Host.Name, InstanceID: target.id, Err: err}})
+			continue
+		}
+		if probe := inlineProbes[target.id]; probe != nil {
+			plans = append(plans, m.planRemoveOne(ctx, host, *probe, false, options))
 			continue
 		}
 		if batchErr != nil {
@@ -395,7 +414,9 @@ func (m *Manager) planHostOrphansRemove(ctx context.Context, host inspectedHost,
 			continue
 		}
 		entries[i] = entry{unit: unit, id: id, probeIdx: len(removableUnits)}
-		removableUnits = append(removableUnits, unit)
+		if unit.Probe == nil {
+			removableUnits = append(removableUnits, unit)
+		}
 	}
 
 	var orphanProbes []InstanceProbe
@@ -410,6 +431,10 @@ func (m *Manager) planHostOrphansRemove(ctx context.Context, host inspectedHost,
 			plans = append(plans, removePlan{
 				summary: RunnerSummary{Host: host.Host.Name, InstanceID: e.unit.UnitName, Err: errors.New(e.errDetail)},
 			})
+			continue
+		}
+		if e.unit.Probe != nil {
+			plans = append(plans, m.planRemoveOne(ctx, host, *e.unit.Probe, false, options))
 			continue
 		}
 		if batchErr != nil {
@@ -450,7 +475,13 @@ func (m *Manager) planRemoveOne(ctx context.Context, host inspectedHost, p Insta
 			plan.summary.Err = err
 			return plan
 		}
-		if err := execRoot(ctx, host.transport, purgeGuard, spec.RunnerDir, spec.User); err != nil {
+		var err error
+		if !p.PurgeCheck.Checked {
+			err = execRoot(ctx, host.transport, purgeGuard, spec.RunnerDir, spec.User)
+		} else if !p.PurgeCheck.OK {
+			err = errors.New(p.PurgeCheck.Error)
+		}
+		if err != nil {
 			plan.summary.Err = fmt.Errorf("verify purge directory: %w", err)
 			return plan
 		}
@@ -511,20 +542,12 @@ func (m *Manager) executeRemoveOne(ctx context.Context, t transport.Transport, p
 
 	unit := spec.UnitName()
 	unitActive := p.Unit.ActiveState == "active" || p.Unit.ActiveState == "activating" || p.Unit.ActiveState == "deactivating"
-	if p.Unit.Exists || unitActive {
-		if err := changeService(ctx, t, unit, ServiceStop, options.Force); err != nil {
-			return err
-		}
-	}
-	if p.Unit.Exists {
-		if err := rootCommand(ctx, t, "systemctl", "disable", "--", unit); err != nil {
-			return err
-		}
-	}
-	if err := rootCommand(ctx, t, "rm", "-f", "--", spec.UnitPath(), systemd.PendingMarkerPath(spec.InstanceID)); err != nil {
-		return err
-	}
-	if !plan.configured {
+	res, err := t.Exec(ctx, transport.ExecRequest{
+		Script: teardownUnitScript, AsRoot: true,
+		Args: []string{unit, spec.UnitPath(), systemd.PendingMarkerPath(spec.InstanceID),
+			strconv.FormatBool(p.Unit.Exists || unitActive), strconv.FormatBool(p.Unit.Exists), strconv.FormatBool(options.Force)},
+	})
+	if !plan.configured && hasLine(res.Stdout, "unit_removed=yes") {
 		defer func() {
 			if err == nil {
 				return
@@ -541,7 +564,7 @@ func (m *Manager) executeRemoveOne(ctx context.Context, t transport.Transport, p
 			}
 		}()
 	}
-	if err := rootCommand(ctx, t, "systemctl", "daemon-reload"); err != nil {
+	if err != nil {
 		return err
 	}
 	if options.LocalOnly && p.DirExists {
@@ -579,6 +602,18 @@ func (m *Manager) executeRemoveOne(ctx context.Context, t transport.Transport, p
 	plan.summary.Actions = actions
 	return nil
 }
+
+const teardownUnitScript = `set -eu
+` + workerScript + idleGuardScript + `
+if [ "$4" = true ]; then
+	if [ "$6" = false ]; then guard_idle "$1" false; fi
+	systemctl stop -- "$1"
+fi
+if [ "$5" = true ]; then systemctl disable -- "$1"; fi
+rm -f -- "$2" "$3"
+printf 'unit_removed=yes\n'
+systemctl daemon-reload
+`
 
 const restoreOrphanScript = `set -eu
 part=$(mktemp -- "${1%/*}/.${1##*/}.part.XXXXXXXX")
@@ -644,7 +679,8 @@ if ! [ -d "$1" ] || [ -L "$1" ] || [ "$(realpath -e -- "$1")" != "$1" ]; then
 	printf 'runner directory must exist and have no symlink components: %s\n' "$1" >&2
 	exit 1
 fi
-if [ "$(stat -c %u -- "$1")" != "$(id -u -- "$2")" ]; then
+if ! dir_uid=$(stat -c %u -- "$1") || ! user_uid=$(id -u -- "$2") ||
+	[ -z "$dir_uid" ] || [ -z "$user_uid" ] || [ "$dir_uid" != "$user_uid" ]; then
 	printf 'runner directory %s is not owned by %s\n' "$1" "$2" >&2
 	exit 1
 fi

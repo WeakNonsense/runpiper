@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,9 +64,12 @@ worker_busy() {
 }
 `
 
-const frameScript = `
+const frameHelpers = `
 begin() { printf '%s\n' "---RP-$nonce-BEGIN $1---"; }
 end() { printf '\n%s\n' "---RP-$nonce-END $1---"; }
+`
+
+const frameScript = frameHelpers + `
 file_section() {
 	begin "$1"
 	cat -- "$2" || exit 1
@@ -149,14 +153,110 @@ unit_section() {
 `
 
 const probeScript = workerScript + frameScript + `
+purge_check_section() {
+	begin "$1.purge"
+	pdir=$2 puser=$3
+	if ! [ -d "$pdir" ] || [ -L "$pdir" ] || [ "$(realpath -e -- "$pdir" 2>/dev/null || true)" != "$pdir" ]; then
+		printf 'ok=no\nerr=runner directory must exist and have no symlink components: %s\n' "$pdir"
+	elif ! dir_uid=$(stat -c %u -- "$pdir" 2>/dev/null) || ! user_uid=$(id -u -- "$puser" 2>/dev/null) ||
+		[ -z "$dir_uid" ] || [ -z "$user_uid" ] || [ "$dir_uid" != "$user_uid" ]; then
+		printf 'ok=no\nerr=runner directory %s is not owned by %s\n' "$pdir" "$puser"
+	else
+		printf 'ok=yes\n'
+	fi
+	end "$1.purge"
+}
+orphan_runner_section() (
+	export LC_ALL=C
+	oid= odir= ouser=
+	cr=$(printf '\r')
+	IFS= read -r line || return 0
+	[ "${line%"$cr"}" = '# Managed by runpiper' ] || return 0
+	while IFS= read -r line; do
+		line=${line%"$cr"}
+		case "$line" in
+			'# instance_id='*) [ -z "$oid" ] || return 0; oid=${line#*=}; [ -n "$oid" ] || return 0 ;;
+			'# runner_dir='*) [ -z "$odir" ] || return 0; odir=${line#*=}; [ -n "$odir" ] || return 0 ;;
+			'# user='*) [ -z "$ouser" ] || return 0; ouser=${line#*=}; [ -n "$ouser" ] || return 0 ;;
+			'#'*) ;;
+			*) break ;;
+		esac
+	done
+	[ "runpiper-$oid.service" = "$1" ] || return 0
+	case "$oid" in ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*) return 0 ;; esac
+	[ "${#oid}" -le 128 ] || return 0
+	case "$ouser" in ''|root|[!a-z_]*|*[!a-z0-9_-]*) return 0 ;; esac
+	[ "${#ouser}" -le 32 ] || return 0
+	case "$odir" in
+		/|/mnt|/etc|/usr|/var|/home|/root|/tmp|*..*|*//*|*/./*|*/.|*/|*[[:space:][:cntrl:]%\"\']*) return 0 ;;
+		/*) ;;
+		*) return 0 ;;
+	esac
+	# Match UTF-8 whitespace and C1 controls even in the C locale.
+	unsafe_utf8=$(printf '\302[\200-\240]|\341\232\200|\342\200[\200-\212\250\251\257]|\342\201\237|\343\200\200')
+	if printf '%s\n' "$odir" | grep -qE "$unsafe_utf8"; then return 0; fi
+	tag="o.$1"
+	# Discard all partial frames if a runner file cannot be read.
+	if output=$(runner_section "$tag" "$odir" ""); then
+		printf '%s\n' "$output"
+		if [ "$include_purge" = true ]; then purge_check_section "$tag" "$odir" "$ouser"; fi
+		begin "$tag.meta_check"
+		printf 'probed_dir=%s\nprobed_user=%s\ncomplete=yes\n' "$odir" "$ouser"
+		end "$tag.meta_check"
+	fi
+)
+orphan_unit_content() (
+	[ -f "$2" ] && [ -r "$2" ] || return 0
+	content=$(cat -- "$2" && printf '.') || return 0
+	content=${content%.}
+	# Shell variables cannot represent NUL. Preserve the original unit bytes
+	# for Go's header validation and skip shell pre-probing in that case.
+	bytes=$(wc -c < "$2") || return 0
+	if ! (export LC_ALL=C; [ "$bytes" -eq "${#content}" ]); then
+		rc=0
+		begin "u.$1.content"
+		cat -- "$2" || rc=$?
+		end "u.$1.content"
+		if [ "$rc" -ne 0 ]; then begin "u.$1.unreadable"; end "u.$1.unreadable"; fi
+		return 0
+	fi
+	begin "u.$1.content"
+	printf '%s' "$content"
+	end "u.$1.content"
+	if [ "$include_orphans" = true ]; then
+		orphan_runner_section "$1" <<EOF_HEADER
+$content
+EOF_HEADER
+	fi
+)
 nonce=$1 sizes=$2 units=$3 pending=$4 declared=$5
-shift 5
+include_users=$6 users_csv=$7 include_orphans=$8 include_purge=$9
+shift 9
+if [ "$include_users" = true ]; then
+	begin users
+	if [ -n "$users_csv" ]; then
+		(
+			IFS=,
+			set -f
+			for u in $users_csv; do
+				if id -u -- "$u" >/dev/null 2>&1; then
+					g=$(id -gn -- "$u" 2>/dev/null || true)
+					printf '%s=exists:%s\n' "$u" "$g"
+				else
+					printf '%s=missing\n' "$u"
+				fi
+			done
+		)
+	fi
+	end users
+fi
 index=0
 while [ "$#" -gt 0 ]; do
 	runner_section "i.$index" "$2" "$3"
 	unit_section "i.$index" "runpiper-$1.service" "$units/runpiper-$1.service" "$pending/$1.pending" true
+	if [ "$include_purge" = true ]; then purge_check_section "i.$index" "$2" "$4"; fi
 	index=$((index + 1))
-	shift 3
+	shift 4
 done
 for file in "$units"/runpiper-*.service "$units"/actions.runner.*.service "$units"/gh-runner-*.service; do
 	[ -e "$file" ] || [ -L "$file" ] || continue
@@ -165,7 +265,8 @@ for file in "$units"/runpiper-*.service "$units"/actions.runner.*.service "$unit
 	case "$name" in
 		runpiper-*)
 			case "$declared" in *"|$name|"*) continue ;; esac
-			unit_section "u.$name" "$name" "$file" "" true
+			unit_section "u.$name" "$name" "$file" "" false
+			orphan_unit_content "$name" "$file"
 			;;
 		*) unit_section "u.$name" "$name" "$file" "" false ;;
 	esac
@@ -182,6 +283,10 @@ func probeNonce() string {
 
 func execProbe(ctx context.Context, t transport.Transport, req transport.ExecRequest) (transport.ExecResult, error) {
 	result, err := t.Exec(ctx, req)
+	return result, sanitizeProbeError(err)
+}
+
+func sanitizeProbeError(err error) error {
 	var execErr *transport.ExecError
 	if errors.As(err, &execErr) {
 		// Probe frames can include private values from a legacy .env.
@@ -189,7 +294,7 @@ func execProbe(ctx context.Context, t transport.Transport, req transport.ExecReq
 		diagnostic.Stdout = ""
 		err = &diagnostic
 	}
-	return result, err
+	return err
 }
 
 func parseSections(output, nonce string) (map[string]string, error) {
@@ -256,6 +361,10 @@ func parseInstance(spec config.RunnerSpec, sections map[string]string, tag strin
 		DotPathContent: dotPath, DotPathMode: state["dotpath_mode"], DotPathOwner: state["dotpath_owner"],
 		Unit: parseUnit(unit, sections[tag+".content"]), Busy: unit["busy"] == "yes",
 	}
+	if data, ok := sections[tag+".purge"]; ok {
+		check := properties(data)
+		p.PurgeCheck = PurgeCheck{Checked: true, OK: check["ok"] == "yes", Error: check["err"]}
+	}
 	if p.RunnerExists && !p.runnerUnreadable {
 		p.RunnerRaw = []byte(sections[tag+".runner"])
 		p.Runner, p.RunnerError = decodeRunnerJSON[DotRunner](p.RunnerRaw)
@@ -307,7 +416,7 @@ func closeHosts(hosts []inspectedHost) {
 	}
 }
 
-// InspectHosts performs one read-only probe per host after preflight. Each
+// InspectHosts performs one read-only probe with preflight per host. Each
 // result carries its own error so a failed host does not hide other hosts.
 func (m *Manager) InspectHosts(ctx context.Context, hosts []config.HostSpec, options ProbeOptions) []HostProbe {
 	inspected := m.inspectHosts(ctx, hosts, options)
@@ -321,32 +430,54 @@ func (m *Manager) InspectHosts(ctx context.Context, hosts []config.HostSpec, opt
 
 func inspectHost(ctx context.Context, t transport.Transport, host config.HostSpec, options ProbeOptions) (p HostProbe) {
 	p.Host = host
-	p.Capabilities, p.Err = t.Preflight(ctx, options.RequirePrivilege)
-	if p.Err != nil {
-		return p
-	}
 	nonce := probeNonce()
+	users := make(map[string]bool)
 	var declared strings.Builder
 	declared.WriteByte('|')
 	for _, spec := range host.Instances {
 		declared.WriteString(spec.UnitName())
 		declared.WriteByte('|')
+		if options.IncludeUsers {
+			users[spec.User] = true
+		}
 	}
-	args := []string{nonce, strconv.FormatBool(options.IncludeWorkSize), systemd.SystemdDir, systemd.PendingDir, declared.String()}
+	userList := slices.Sorted(maps.Keys(users))
+	args := []string{nonce, strconv.FormatBool(options.IncludeWorkSize), systemd.SystemdDir, systemd.PendingDir, declared.String(),
+		strconv.FormatBool(options.IncludeUsers), strings.Join(userList, ","),
+		strconv.FormatBool(options.IncludeOrphanDirs), strconv.FormatBool(options.IncludePurgeCheck)}
 	for _, spec := range host.Instances {
-		args = append(args, spec.InstanceID, spec.RunnerDir, spec.WorkFolder)
+		args = append(args, spec.InstanceID, spec.RunnerDir, spec.WorkFolder, spec.User)
 	}
-	res, err := execProbe(ctx, t, transport.ExecRequest{
-		Script: probeScript, Args: args, AsRoot: options.RequirePrivilege || p.Capabilities.CanSudo,
+	caps, res, err := t.PreflightExec(ctx, transport.PreflightExecRequest{
+		Script: probeScript, Args: args, RequirePrivilege: options.RequirePrivilege, PreferRoot: true,
 	})
+	p.Capabilities = caps
 	if err != nil {
-		p.Err = err
+		p.Err = sanitizeProbeError(err)
 		return p
 	}
 	sections, err := parseSections(res.Stdout, nonce)
 	if err != nil {
 		p.Err = err
 		return p
+	}
+	if options.IncludeUsers {
+		data, ok := sections["users"]
+		if !ok {
+			p.Err = fmt.Errorf("probe omitted users section")
+			return p
+		}
+		p.Users = make(map[string]UserProbe, len(userList))
+		entries := properties(data)
+		for _, user := range userList {
+			value := entries[user]
+			group, exists := strings.CutPrefix(value, "exists:")
+			if !exists && value != "missing" {
+				p.Err = fmt.Errorf("probe omitted or returned invalid data for user %q", user)
+				return p
+			}
+			p.Users[user] = UserProbe{Exists: exists, PrimaryGroup: group}
+		}
 	}
 	for i, spec := range host.Instances {
 		tag := "i." + strconv.Itoa(i)
@@ -360,11 +491,11 @@ func inspectHost(ctx context.Context, t transport.Transport, host config.HostSpe
 		}
 		p.Instances = append(p.Instances, parseInstance(spec, sections, tag))
 	}
-	p.parseUnitScan(sections)
+	p.parseUnitScan(sections, options.IncludeOrphanDirs)
 	return p
 }
 
-func (p *HostProbe) parseUnitScan(sections map[string]string) {
+func (p *HostProbe) parseUnitScan(sections map[string]string, includeOrphanDirs bool) {
 	for tag, data := range sections {
 		name, ok := strings.CutPrefix(tag, "u.")
 		if !ok {
@@ -377,14 +508,29 @@ func (p *HostProbe) parseUnitScan(sections map[string]string) {
 		state := properties(data)
 		if strings.HasPrefix(name, systemd.UnitPrefix) {
 			content := sections["u."+name+".content"]
+			if _, unreadable := sections["u."+name+".unreadable"]; unreadable {
+				content = ""
+			}
 			meta, managed, err := systemd.ParseManagedHeader(content)
 			if !managed {
 				err = fmt.Errorf("unit lacks a runpiper ownership header")
 			}
-			p.OrphanUnits = append(p.OrphanUnits, OrphanUnit{
+			unit := OrphanUnit{
 				Metadata: meta, UnitName: name, ActiveState: state["ActiveState"],
 				UnitFileState: state["UnitFileState"], Busy: state["busy"] == "yes", HeaderError: err, content: content,
-			})
+			}
+			if includeOrphanDirs {
+				if _, err := unit.RemovableID(); err == nil {
+					tag := "o." + name
+					check := properties(sections[tag+".meta_check"])
+					if _, ok := sections[tag+".state"]; ok && check["complete"] == "yes" &&
+						check["probed_dir"] == meta.RunnerDir && check["probed_user"] == meta.User {
+						probe := parseOrphanInstance(p.Host, unit, sections, tag)
+						unit.Probe = &probe
+					}
+				}
+			}
+			p.OrphanUnits = append(p.OrphanUnits, unit)
 		} else {
 			p.UnmanagedUnits = append(p.UnmanagedUnits, UnmanagedUnit{
 				UnitName: name, ActiveState: state["ActiveState"], UnitFileState: state["UnitFileState"],

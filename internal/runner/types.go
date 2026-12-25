@@ -55,6 +55,17 @@ type UnitState struct {
 	Content          string
 }
 
+type UserProbe struct {
+	Exists       bool
+	PrimaryGroup string
+}
+
+type PurgeCheck struct {
+	Checked bool
+	OK      bool
+	Error   string
+}
+
 type InstanceProbe struct {
 	Spec             config.RunnerSpec
 	DirExists        bool
@@ -87,6 +98,7 @@ type InstanceProbe struct {
 	WorkSize         string
 	State            ConfigState
 	Diffs            []string
+	PurgeCheck       PurgeCheck
 }
 
 type OrphanUnit struct {
@@ -96,6 +108,7 @@ type OrphanUnit struct {
 	UnitFileState string
 	Busy          bool
 	HeaderError   error
+	Probe         *InstanceProbe
 	content       string
 }
 
@@ -119,14 +132,18 @@ type HostProbe struct {
 	Host           config.HostSpec
 	Capabilities   transport.HostCapabilities
 	Instances      []InstanceProbe
+	Users          map[string]UserProbe
 	OrphanUnits    []OrphanUnit
 	UnmanagedUnits []UnmanagedUnit
 	Err            error
 }
 
 type ProbeOptions struct {
-	IncludeWorkSize  bool
-	RequirePrivilege bool
+	IncludeWorkSize   bool
+	RequirePrivilege  bool
+	IncludeUsers      bool
+	IncludeOrphanDirs bool
+	IncludePurgeCheck bool
 }
 
 type ApplyOptions struct {

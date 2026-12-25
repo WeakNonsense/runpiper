@@ -9,12 +9,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/WeakNonsense/runpiper/internal/config"
-	"github.com/WeakNonsense/runpiper/internal/systemd"
 	"github.com/WeakNonsense/runpiper/internal/transport"
 )
 
@@ -73,12 +73,13 @@ func TestApplyRuntimeFileConvergence(t *testing.T) {
 		skip, fail, writeUnit bool
 	}{
 		{name: "dry run", options: ApplyOptions{DryRun: true}},
-		{name: "idle", busyReplies: []string{"idle"}},
+		{name: "idle"},
 		{name: "busy at planning", unitState: "busy=yes\n", skip: true},
-		{name: "became busy", busyReplies: []string{"busy"}, skip: true},
+		{name: "became busy", skip: true},
+		{name: "mid-apply wait", options: ApplyOptions{IdleOptions: IdleOptions{WaitIdle: true}}, busyReplies: []string{"idle"}},
 		{name: "wait", unitState: "busy=yes\n", options: ApplyOptions{IdleOptions: IdleOptions{WaitIdle: true}}, busyReplies: []string{"busy", "idle"}},
 		{name: "force", unitState: "busy=yes\n", options: ApplyOptions{IdleOptions: IdleOptions{Force: true}}, writeUnit: true},
-		{name: "interrupted", busyReplies: []string{"idle"}, fail: true},
+		{name: "interrupted", fail: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			frames := configuredFrames(t, spec, tc.unitState)
@@ -92,6 +93,8 @@ func TestApplyRuntimeFileConvergence(t *testing.T) {
 			m.TokenOptions.IsTerminal = func() bool { t.Error("runtime file update requested a token"); return false }
 			base := fake.ExecFunc
 			replies := slices.Clone(tc.busyReplies)
+			var allowSkip []string
+			force := strconv.FormatBool(tc.options.Force)
 			fake.ExecFunc = func(ctx context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
 				if req.Script == checkWorkerScript {
 					if len(replies) == 0 {
@@ -101,8 +104,25 @@ func TestApplyRuntimeFileConvergence(t *testing.T) {
 					replies = replies[1:]
 					return transport.ExecResult{Stdout: reply + "\n"}, nil
 				}
-				if tc.fail && req.Script == guardedServiceScript {
-					return transport.ExecResult{}, errors.New("connection lost before restart")
+				if req.Script == preparePendingScript {
+					if req.Args[3] != force {
+						t.Fatalf("unexpected prepare force flag: got %q, want %q", req.Args[3], force)
+					}
+					allowSkip = append(allowSkip, req.Args[4])
+					if len(allowSkip) == 1 && (tc.name == "became busy" || tc.name == "mid-apply wait") {
+						return transport.ExecResult{Stdout: "busy\n"}, nil
+					}
+				}
+				if req.Script == finishUnitConvergeScript {
+					if req.Args[3] != strconv.FormatBool(tc.writeUnit) {
+						t.Fatalf("unexpected unit write flag: %v", req.Args)
+					}
+					if req.Args[4] != force {
+						t.Fatalf("unexpected finish force flag: got %q, want %q", req.Args[4], force)
+					}
+					if tc.fail {
+						return transport.ExecResult{}, errors.New("connection lost before restart")
+					}
 				}
 				return base(ctx, req)
 			}
@@ -111,8 +131,19 @@ func TestApplyRuntimeFileConvergence(t *testing.T) {
 				t.Fatalf("error=%v, remaining busy responses=%v, stderr=%s", err, replies, stderr)
 			}
 			var want []string
-			for range tc.busyReplies {
-				want = append(want, "busy probe")
+			switch tc.name {
+			case "mid-apply wait":
+				want = append(want, "prepare pending", "busy probe")
+				if !slices.Equal(allowSkip, []string{"true", "false"}) {
+					t.Fatalf("wrong busy recheck flags: %v", allowSkip)
+				}
+			case "wait":
+				want = append(want, "busy probe", "busy probe")
+				if !slices.Equal(allowSkip, []string{"false"}) {
+					t.Fatalf("initial busy probe should disable skip after waiting: %v", allowSkip)
+				}
+			case "became busy":
+				want = append(want, "prepare pending")
 			}
 			switch {
 			case tc.options.DryRun:
@@ -124,19 +155,7 @@ func TestApplyRuntimeFileConvergence(t *testing.T) {
 					t.Fatalf("skip output: %s, stderr: %s", out, stderr)
 				}
 			default:
-				want = append(want, "mark pending", "write .env", "chgrp bot "+spec.RunnerDir+"/.env", "write .path", "chgrp bot "+spec.RunnerDir+"/.path")
-				if tc.writeUnit {
-					want = append(want, "write "+spec.UnitName())
-				}
-				want = append(want, "restorecon", "systemctl daemon-reload", "systemctl enable -- "+spec.UnitName())
-				if tc.options.Force {
-					want = append(want, "systemctl restart -- "+spec.UnitName())
-				} else {
-					want = append(want, "restart")
-				}
-				if !tc.fail {
-					want = append(want, "rm -f -- "+systemd.PendingMarkerPath(spec.InstanceID))
-				}
+				want = append(want, "prepare pending", "sync runner files", "finish "+spec.UnitName())
 			}
 			expectTrace(t, fake, want...)
 		})
@@ -266,7 +285,7 @@ func TestLinuxRunnerFileProbeAndReplacement(t *testing.T) {
 	}
 	bin := filepath.Join(dir, "bin")
 	writeTestFile(t, filepath.Join(bin, "chgrp"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n", 0o755)
-	if out := runScript(t, chgrpRunnerFileScript, bin, dir, "bot", ".env"); out != "--no-dereference\n--\nbot\n"+env+"\n" {
+	if out := runScript(t, chgrpRunnerFilesScript+"\nchgrp_runner_files \"$@\"\n", bin, dir, "bot", ".env"); out != "--no-dereference\n--\nbot\n"+env+"\n" {
 		t.Fatalf("chgrp arguments: %q", out)
 	}
 	alias := filepath.Join(dir, "alias")
@@ -274,7 +293,7 @@ func TestLinuxRunnerFileProbeAndReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, unsafe := range []string{alias, filepath.Join(alias, "target"), filepath.Join(dir, "missing")} {
-		if out, err := scriptOutput(t, chgrpRunnerFileScript, bin, unsafe, "bot", ".env"); err == nil ||
+		if out, err := scriptOutput(t, chgrpRunnerFilesScript+"\nchgrp_runner_files \"$@\"\n", bin, unsafe, "bot", ".env"); err == nil ||
 			!strings.Contains(out, "runner directory must exist and have no symlink components") {
 			t.Fatalf("unsafe runner directory %q accepted: %q, %v", unsafe, out, err)
 		}
@@ -310,6 +329,10 @@ func TestProbeErrorOmitsPrivateFileContent(t *testing.T) {
 	_, err := execProbe(t.Context(), fake, transport.ExecRequest{Script: probeScript})
 	if err == nil || strings.Contains(err.Error(), "local-secret") || !strings.Contains(err.Error(), "failed to read unit") {
 		t.Fatalf("probe diagnostic: %v", err)
+	}
+	p := inspectHost(t.Context(), fake, oneHost(testSpec())[0], ProbeOptions{})
+	if p.Err == nil || strings.Contains(p.Err.Error(), "local-secret") || !strings.Contains(p.Err.Error(), "failed to read unit") {
+		t.Fatalf("preflight probe diagnostic: %v", p.Err)
 	}
 }
 
@@ -348,7 +371,7 @@ hosts:
 	base := fakes["h1"].ExecFunc
 	fakes["h1"].ExecFunc = func(execCtx context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
 		switch req.Script {
-		case probeScript, resolveUserScript, checksumScript + checkCacheScript:
+		case probeScript, checksumScript + checkCacheScript:
 			return base(execCtx, req)
 		case checksumScript + downloadScript:
 			cancel()

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -363,12 +364,14 @@ if [ "$1" = -O ]; then
 fi
 for last do :; done
 case "$last" in
-	*'uname -s'*) printf 'Linux\naarch64\n0\nroot\nyes\nyes\n' ;;
 	*disconnect-marker*) printf 'connection lost\n' >&2; exit 255 ;;
 	*) exec sh -c "$last" ;;
 esac
 `
 	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "uname"), []byte("#!/bin/sh\ncase \"$1\" in -s) printf 'Linux\\n';; -m) printf 'aarch64\\n';; esac\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -402,6 +405,15 @@ esac
 	}
 	if !slices.Equal(ssh.args, wantArgs) {
 		t.Fatalf("ssh argv = %q; want %q", ssh.args, wantArgs)
+	}
+	caps, result, err := tr.PreflightExec(t.Context(), PreflightExecRequest{
+		Script: "IFS= read -r line\nprintf '%s' \"$line\" >&2\nexit 255",
+		Stdin:  strings.NewReader(sshTestInput + "\n"), Redact: []string{sshTestInput},
+	})
+	var diagnostic *ExecError
+	if !errors.As(err, &diagnostic) || caps.Arch != "arm64" || result.ExitCode != 255 ||
+		result.Stderr != sshTestInput || diagnostic.Stderr != "[REDACTED]" {
+		t.Fatalf("cold SSH payload exit 255 = %+v, %+v, %v", caps, result, err)
 	}
 	testSSHExecution(t, tr)
 	if err := tr.Close(); err != nil {
@@ -512,5 +524,346 @@ func TestRedact(t *testing.T) {
 	}
 	if !slices.Equal(secrets, []string{"", "abc", "abcdef", "other"}) || Redact("safe", nil) != "safe" {
 		t.Fatal("Redact changed input or redacted without any secrets")
+	}
+}
+
+func TestPreflightExecSingleRoundtrip(t *testing.T) {
+	tr := &shellTransport{name: "test", sudo: true}
+	var bootstrap, warm atomic.Int32
+	const payload = "printf 'payload\\n'"
+	tr.run = func(_ context.Context, argv []string, _ io.Reader, stdout, _ io.Writer) (int, error) {
+		if argv[2] == preflightExecScript {
+			bootstrap.Add(1)
+			_, err := io.WriteString(stdout, preflightTestCaps(argv[4])+"---RP-"+argv[4]+"-BODY-BEGIN---\npayload\n")
+			return 0, err
+		}
+		warm.Add(1)
+		if !slices.Equal(argv, []string{"sh", "-c", payload, "--"}) {
+			t.Errorf("unexpected warm execution %q", argv)
+		}
+		_, err := io.WriteString(stdout, "payload\n")
+		return 0, err
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 8 {
+		wg.Go(func() {
+			<-start
+			caps, res, err := tr.PreflightExec(t.Context(), PreflightExecRequest{Script: payload})
+			if caps.Arch != "x64" || res.Stdout != "payload\n" || res.ExitCode != 0 || err != nil {
+				t.Errorf("PreflightExec = %+v, %+v, %v", caps, res, err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if bootstrap.Load() != 1 || warm.Load() != 7 {
+		t.Fatalf("bootstrap=%d warm=%d, want 1 bootstrap and 7 warm calls", bootstrap.Load(), warm.Load())
+	}
+	if _, err := tr.Preflight(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.Exec(t.Context(), ExecRequest{Script: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if bootstrap.Load() != 1 || warm.Load() != 8 {
+		t.Fatalf("cached preflight or exec reprobed: bootstrap=%d warm=%d", bootstrap.Load(), warm.Load())
+	}
+}
+
+func preflightTestCaps(nonce string) string {
+	return "---RP-" + nonce + "-CAPS-BEGIN---\nLinux\nx86_64\n1000\nbot\nyes\nyes\n---RP-" + nonce + "-CAPS-END---\n"
+}
+
+func TestPreflightExecPrivilegeAndArchGating(t *testing.T) {
+	requirePOSIXShell(t)
+	bin := t.TempDir()
+	for name, script := range map[string]string{
+		"uname": "case \"$1\" in -s) printf '%s\\n' \"$TEST_OS\";; -m) printf '%s\\n' \"$TEST_ARCH\";; esac",
+		"id":    "case \"$1\" in -u) printf '%s\\n' \"$TEST_UID\";; -un) printf 'runner\\n';; esac",
+		"sudo":  "[ \"$1\" = -n ] && [ \"$TEST_SUDO\" = yes ] || exit 1\n[ \"$2\" != true ] || exit 0\nshift 2\nTEST_ELEVATED=yes; export TEST_ELEVATED\nexec \"$@\"",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TEST_ELEVATED", "")
+	for _, host := range []struct {
+		name, os, arch, uid, sudo string
+		allowSudo                 bool
+		unavailable               string
+	}{
+		{"root", "Linux", "x86_64", "0", "no", false, ""},
+		{"sudo", "Linux", "amd64", "1000", "yes", true, ""},
+		{"no sudo", "Linux", "aarch64", "1000", "no", true, ""},
+		{"sudo disabled", "Linux", "armv7l", "1000", "yes", false, ""},
+		{"non-Linux", "Darwin", "aarch64", "0", "no", false, "expected Linux"},
+		{"unsupported root", "Linux", "riscv64", "0", "no", false, "unsupported machine architecture"},
+		{"unsupported sudo", "Linux", "s390x", "1000", "yes", true, "unsupported machine architecture"},
+		{"unsupported denied", "Linux", "i686", "1000", "no", false, "unsupported machine architecture"},
+	} {
+		for _, require := range []bool{false, true} {
+			for _, prefer := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/require=%t/prefer=%t", host.name, require, prefer), func(t *testing.T) {
+					t.Setenv("TEST_OS", host.os)
+					t.Setenv("TEST_ARCH", host.arch)
+					t.Setenv("TEST_UID", host.uid)
+					t.Setenv("TEST_SUDO", host.sudo)
+					input, err := os.CreateTemp(t.TempDir(), "stdin")
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = input.Close() })
+					if _, err := input.WriteString("secret input\n"); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := input.Seek(0, io.SeekStart); err != nil {
+						t.Fatal(err)
+					}
+					tr := &shellTransport{name: "gate", sudo: host.allowSudo, run: runProcess}
+					req := PreflightExecRequest{
+						Script: "IFS= read -r line\nprintf '%s|%s|%s\\n' \"$1\" \"$line\" \"$TEST_ELEVATED\"",
+						Args:   []string{"quoted 'argument'"}, Stdin: input, RequirePrivilege: require, PreferRoot: prefer,
+					}
+					wantErr := host.unavailable
+					canSudo := host.uid == "0" || (host.sudo == "yes" && host.allowSudo)
+					if wantErr == "" && require && !canSudo {
+						wantErr = "requires elevated privileges"
+					}
+					caps, res, err := tr.PreflightExec(t.Context(), req)
+					if wantErr != "" {
+						offset, seekErr := input.Seek(0, io.SeekCurrent)
+						if err == nil || !strings.Contains(err.Error(), wantErr) || res.Stdout != "" || seekErr != nil || offset != 0 {
+							t.Fatalf("gated payload = %+v, %v; stdin offset %d, %v", res, err, offset, seekErr)
+						}
+						if (tr.caps == nil) != (host.unavailable != "") {
+							t.Fatalf("unexpected capability cache %+v", tr.caps)
+						}
+						if host.unavailable == "" {
+							if _, _, err := tr.PreflightExec(t.Context(), req); err == nil || !strings.Contains(err.Error(), wantErr) {
+								t.Fatalf("warm privilege gating error = %v", err)
+							}
+						}
+						return
+					}
+					want := "quoted 'argument'|secret input|"
+					if host.uid != "0" && canSudo && (require || prefer) {
+						want += "yes"
+					}
+					if err != nil || res.Stdout != want+"\n" || caps.CanSudo != canSudo {
+						t.Fatalf("capabilities=%+v, payload=%+v, err=%v, want %q", caps, res, err, want+"\n")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestPreflightExecFramingAndRedaction(t *testing.T) {
+	const secret = "private'secret"
+	for _, tc := range []struct {
+		name, mode, want string
+		code             int
+		wantExecError    bool
+	}{
+		{"missing CAPS success", "no caps", "invalid capability probe output", 0, false},
+		{"missing CAPS failure", "no caps", "capability probe exited with status 19", 19, false},
+		{"unanchored CAPS begin", "bad begin", "invalid capability probe output", 0, false},
+		{"unanchored CAPS end", "bad end", "invalid capability probe output", 0, false},
+		{"missing BODY success", "no body", "incomplete payload frame", 0, false},
+		{"missing BODY failure", "no body", "command exited with status 19", 19, true},
+		{"unanchored BODY", "bad body", "incomplete payload frame", 0, false},
+		{"unsupported architecture redaction", "unsupported", "unsupported machine architecture", 0, false},
+		{"banner and payload exit 255", "body", "command exited with status 255", 255, true},
+		{"successful payload preserves frame-like text", "body", "", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := PreflightExecRequest{Script: "printf '%s' \"$1\"", Args: []string{secret},
+				Redact: []string{secret}, RequirePrivilege: true, Stdin: strings.NewReader("stdin\n")}
+			tr := &shellTransport{name: "test " + secret}
+			tr.run = func(_ context.Context, argv []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+				if argv[2] != preflightExecScript || len(argv[4]) != 32 || !slices.Equal(argv[8:], []string{req.Script, secret}) || stdin != req.Stdin {
+					t.Fatalf("bootstrap did not pass the payload arguments and stdin through: %q", argv)
+				}
+				nonce := argv[4]
+				frame := preflightTestCaps(nonce)
+				switch tc.mode {
+				case "no caps":
+					frame = secret + "\n"
+				case "bad begin":
+					frame = "banner" + frame
+				case "bad end":
+					frame = strings.Replace(frame, "\n---RP-"+nonce+"-CAPS-END", " ---RP-"+nonce+"-CAPS-END", 1)
+				case "bad body":
+					frame += "banner---RP-" + nonce + "-BODY-BEGIN---\n"
+				case "unsupported":
+					frame = strings.Replace(frame, "x86_64", secret, 1)
+				case "body":
+					frame = "login banner\n" + frame + "---RP-" + nonce + "-BODY-BEGIN---\n" + secret + "\n---RP-" + nonce + "-PRIV-DENIED---\n"
+				}
+				_, outErr := io.WriteString(stdout, frame)
+				_, stderrErr := io.WriteString(stderr, secret)
+				return tc.code, errors.Join(outErr, stderrErr)
+			}
+			caps, res, err := tr.PreflightExec(t.Context(), req)
+			if tc.want == "" {
+				if err != nil || caps.Arch != "x64" || !strings.HasPrefix(res.Stdout, secret+"\n---RP-") {
+					t.Fatalf("capabilities=%+v, payload=%+v, err=%v", caps, res, err)
+				}
+				return
+			}
+			var diagnostic *ExecError
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), secret) ||
+				strings.Contains(err.Error(), "CAPS-BEGIN") || errors.As(err, &diagnostic) != tc.wantExecError {
+				t.Fatalf("invalid error: %v", err)
+			}
+			if diagnostic != nil {
+				wantCommand := shellJoin([]string{"sudo", "-n", "--", "sh", "-c", req.Script, "--", "[REDACTED]"})
+				if diagnostic.Command != wantCommand || diagnostic.ExitCode != tc.code ||
+					diagnostic.Stderr != "[REDACTED]" || (tc.mode == "no body" && diagnostic.Stdout != "") {
+					t.Fatalf("invalid payload diagnostic: %+v", diagnostic)
+				}
+			}
+		})
+	}
+}
+
+func TestPreflightExecColdPrivilegeEnforcement(t *testing.T) {
+	const secret = "private host"
+	for _, tc := range []struct {
+		name, want string
+		hasBody    bool
+		code       int
+		runErr     error
+		wantCode   int
+	}{
+		{name: "unexpected payload", hasBody: true, want: "requires elevated privileges", wantCode: -1},
+		{name: "missing body with exit status", code: 19, want: "command exited with status 19", wantCode: 19},
+		{name: "missing body with transport error", code: -1, runErr: errors.New("connection lost"), want: "command transport: connection lost", wantCode: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &shellTransport{name: secret}
+			tr.run = func(_ context.Context, argv []string, _ io.Reader, stdout, stderr io.Writer) (int, error) {
+				nonce := argv[4]
+				frame := strings.Replace(preflightTestCaps(nonce), "\nyes\nyes\n", "\nyes\nno\n", 1)
+				if tc.hasBody {
+					frame += "---RP-" + nonce + "-BODY-BEGIN---\npayload\n"
+				}
+				_, outErr := io.WriteString(stdout, frame)
+				_, stderrErr := io.WriteString(stderr, secret)
+				return tc.code, errors.Join(tc.runErr, outErr, stderrErr)
+			}
+			caps, res, err := tr.PreflightExec(t.Context(), PreflightExecRequest{
+				Script: "true", RequirePrivilege: true, Redact: []string{secret},
+			})
+			if caps.CanSudo || caps.RemoteUID != 1000 || res != (ExecResult{ExitCode: tc.wantCode}) ||
+				err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), secret) {
+				t.Fatalf("capabilities=%+v, payload=%+v, err=%v", caps, res, err)
+			}
+		})
+	}
+}
+
+type preflightObservedContext struct {
+	context.Context
+	checked chan struct{}
+	once    sync.Once
+}
+
+func (c *preflightObservedContext) Err() error {
+	err := c.Context.Err()
+	c.once.Do(func() { close(c.checked) })
+	return err
+}
+
+func TestPreflightExecCanceledWaitingForColdLock(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	observed := &preflightObservedContext{Context: ctx, checked: make(chan struct{})}
+	tr := &shellTransport{name: "test"}
+	tr.run = func(context.Context, []string, io.Reader, io.Writer, io.Writer) (int, error) {
+		t.Error("canceled request started the capability probe")
+		return -1, context.Canceled
+	}
+	tr.mu.Lock()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		caps, res, err := tr.PreflightExec(observed, PreflightExecRequest{Script: "true", Redact: []string{"canceled"}})
+		if caps != (HostCapabilities{}) || res != (ExecResult{ExitCode: -1}) ||
+			!errors.Is(err, context.Canceled) || err.Error() != "context [REDACTED]" {
+			t.Errorf("canceled preflight capabilities=%+v, result=%+v, err=%v", caps, res, err)
+		}
+	})
+	<-observed.checked
+	cancel()
+	tr.mu.Unlock()
+	wg.Wait()
+}
+
+func TestPreflightExecValidationAndTransportError(t *testing.T) {
+	const secret = "sensitive context detail"
+	tr := &shellTransport{name: "test", run: func(_ context.Context, _ []string, _ io.Reader, _, _ io.Writer) (int, error) {
+		return -1, fmt.Errorf("%s: %w", secret, context.Canceled)
+	}}
+	if _, _, err := tr.PreflightExec(t.Context(), PreflightExecRequest{}); err == nil || err.Error() != "set Script" {
+		t.Fatalf("empty script returned %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := tr.PreflightExec(ctx, PreflightExecRequest{Script: "true"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled context returned %v", err)
+	}
+	if runtime.GOOS != "linux" {
+		tr.requireLocalLinux = true
+		if _, _, err := tr.PreflightExec(t.Context(), PreflightExecRequest{Script: "true"}); err == nil || !strings.Contains(err.Error(), "local mode requires Linux") {
+			t.Fatalf("local platform check returned %v", err)
+		}
+		tr.requireLocalLinux = false
+	}
+	_, res, err := tr.PreflightExec(t.Context(), PreflightExecRequest{Script: "true", Redact: []string{secret}})
+	if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), secret) || res.ExitCode != -1 {
+		t.Fatalf("transport error = %v, result = %+v", err, res)
+	}
+}
+
+func TestFakeTransportPreflightExecRecordsOneCall(t *testing.T) {
+	fake := &FakeTransport{Name: "test"}
+	fake.ExecFunc = func(_ context.Context, req ExecRequest) (ExecResult, error) {
+		if !req.AsRoot || req.Script != "true" || !slices.Equal(req.Args, []string{"arg"}) || len(fake.Calls()) != 2 {
+			t.Fatalf("unexpected fake payload: %+v", req)
+		}
+		return ExecResult{Stdout: "payload"}, nil
+	}
+	req := PreflightExecRequest{Script: "true", Args: []string{"arg"}, RequirePrivilege: true, PreferRoot: true}
+	if _, _, err := fake.PreflightExec(t.Context(), req); err == nil || !strings.Contains(err.Error(), "requires elevated privileges") {
+		t.Fatalf("fake accepted an unprivileged request: %v", err)
+	}
+	fake.PreflightFunc = func(_ context.Context, require bool) (HostCapabilities, error) {
+		if !require {
+			t.Fatal("fake preflight was missing RequirePrivilege")
+		}
+		return HostCapabilities{CanSudo: true}, nil
+	}
+	if caps, res, err := fake.PreflightExec(t.Context(), req); err != nil || !caps.CanSudo || res.Stdout != "payload" {
+		t.Fatalf("fake returned %+v, %+v, %v", caps, res, err)
+	}
+	fake.PreflightExecFunc = func(_ context.Context, got PreflightExecRequest) (HostCapabilities, ExecResult, error) {
+		if !got.PreferRoot || !got.RequirePrivilege || got.Script != req.Script {
+			t.Fatalf("fake custom handler received %+v", got)
+		}
+		return HostCapabilities{}, ExecResult{Stdout: "custom"}, nil
+	}
+	if _, res, err := fake.PreflightExec(t.Context(), req); err != nil || res.Stdout != "custom" {
+		t.Fatalf("fake custom probe returned %+v, %v", res, err)
+	}
+	calls := fake.Calls()
+	if len(calls) != 3 || calls[0].Request.AsRoot || !calls[1].Request.AsRoot || calls[2].Request.AsRoot {
+		t.Fatalf("fake privileges or call count: %+v", calls)
+	}
+	for _, call := range calls {
+		if call.Method != "PreflightExec" || !call.PreferRoot || !call.RequirePrivilege {
+			t.Fatalf("unexpected fake call: %+v", call)
+		}
 	}
 }

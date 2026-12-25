@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -233,12 +234,22 @@ func fakeHost(name string, frames map[string]string, exec func(transport.ExecReq
 		Name: name, Capabilities: transport.HostCapabilities{OS: "Linux", Arch: "x64", CanSudo: true},
 		ExecFunc: func(_ context.Context, req transport.ExecRequest) (transport.ExecResult, error) {
 			if strings.Contains(req.Script, "declared=$5") {
-				var out strings.Builder
-				for tag, content := range frames {
-					fmt.Fprintf(&out, "---RP-%s-BEGIN %s---\n%s\n---RP-%s-END %s---\n", req.Args[0], tag, content, req.Args[0], tag)
+				sections := maps.Clone(frames)
+				if sections == nil {
+					sections = make(map[string]string)
 				}
-				fmt.Fprintf(&out, "---RP-%s-BEGIN done---\n\n---RP-%s-END done---\n", req.Args[0], req.Args[0])
-				return transport.ExecResult{Stdout: out.String()}, nil
+				if req.Args[5] == "true" {
+					if _, ok := sections["users"]; !ok {
+						var users strings.Builder
+						for user := range strings.SplitSeq(req.Args[6], ",") {
+							if user != "" {
+								fmt.Fprintf(&users, "%s=exists:%s\n", user, user)
+							}
+						}
+						sections["users"] = users.String()
+					}
+				}
+				return cliProbeReply(req.Args[0], sections), nil
 			}
 			if exec != nil {
 				return exec(req)
@@ -246,6 +257,15 @@ func fakeHost(name string, frames map[string]string, exec func(transport.ExecReq
 			return transport.ExecResult{}, errors.New("unexpected command after probe")
 		},
 	}
+}
+
+func cliProbeReply(nonce string, sections map[string]string) transport.ExecResult {
+	var out strings.Builder
+	for tag, content := range sections {
+		fmt.Fprintf(&out, "---RP-%s-BEGIN %s---\n%s\n---RP-%s-END %s---\n", nonce, tag, content, nonce, tag)
+	}
+	fmt.Fprintf(&out, "---RP-%s-BEGIN done---\n\n---RP-%s-END done---\n", nonce, nonce)
+	return transport.ExecResult{Stdout: out.String()}
 }
 
 func configuredCLIFrames(t *testing.T, filename, workFolder, active string) map[string]string {
@@ -326,15 +346,15 @@ func TestStatus(t *testing.T) {
 	}
 	for _, fake := range []*transport.FakeTransport{alpha, empty, zeta} {
 		calls := fake.Calls()
-		if len(calls) != 3 || calls[0].RequirePrivilege || calls[1].Request.Args[1] != "true" ||
-			calls[1].Request.AsRoot != fake.Capabilities.CanSudo || calls[2].Method != "Close" {
+		if len(calls) != 2 || calls[0].Method != "PreflightExec" || calls[0].RequirePrivilege || calls[0].Request.Args[1] != "true" ||
+			calls[0].Request.AsRoot != fake.Capabilities.CanSudo || calls[1].Method != "Close" {
 			t.Fatalf("%s received an unexpected status probe", fake.Name)
 		}
 	}
 
 	out, stderr, code = executeManaged(t, filename, fakeManager(zeta), nil, "status", "--only", "worker-02")
 	requireCLIResult(t, out, stderr, code, 0, "worker-02")
-	if strings.Contains(out, "worker-01") || !strings.Contains(zeta.Calls()[4].Request.Args[4], "|runpiper-worker-01.service|") {
+	if strings.Contains(out, "worker-01") || !strings.Contains(zeta.Calls()[2].Request.Args[4], "|runpiper-worker-01.service|") {
 		t.Fatalf("filtered status should keep all declared units in the host scan:\n%s", out)
 	}
 
@@ -348,12 +368,8 @@ func TestStatus(t *testing.T) {
 func TestApply(t *testing.T) {
 	filename := writeConfig(t, "apply.yaml", cliFixture)
 	frames := configuredCLIFrames(t, filename, "actual_work", "active")
-	alpha := fakeHost("alpha", frames, func(req transport.ExecRequest) (transport.ExecResult, error) {
-		if strings.Contains(req.Script, "id -gn") {
-			return transport.ExecResult{Stdout: "missing\n"}, nil
-		}
-		return transport.ExecResult{}, errors.New("unexpected write in dry-run")
-	})
+	frames["users"] = "bot=missing"
+	alpha := fakeHost("alpha", frames, nil)
 	m := fakeManager(alpha)
 	m.TokenOptions.IsTerminal = func() bool { t.Error("dry-run attempted to prompt"); return false }
 	out, stderr, code := executeManaged(t, filename, m, nil, "apply", "--only", "single", "--dry-run", "--force",
@@ -362,7 +378,7 @@ func TestApply(t *testing.T) {
 		"request removal token at https://github.com/Team/Repo/settings/actions/runners",
 		"request registration token at https://github.com/Team/Repo/settings/actions/runners/new?arch=x64&os=linux",
 		"verify cache or acquire runner release 2.339.1 (x64)", "mark pending, sync .env, sync .path")
-	if calls := alpha.Calls(); len(calls) != 4 || !calls[0].RequirePrivilege || calls[1].Request.Args[1] != "false" {
+	if calls := alpha.Calls(); len(calls) != 2 || !calls[0].RequirePrivilege || calls[0].Request.Args[1] != "false" {
 		t.Fatal("apply dry-run should probe with privilege, skip work size, and resolve the user")
 	}
 
@@ -370,8 +386,6 @@ func TestApply(t *testing.T) {
 	var registered bool
 	alpha = fakeHost("alpha", map[string]string{"i.0.state": "", "i.0.unit": ""}, func(req transport.ExecRequest) (transport.ExecResult, error) {
 		switch {
-		case strings.Contains(req.Script, "id -gn"):
-			return transport.ExecResult{Stdout: "group=bot\n"}, nil
 		case strings.Contains(req.Script, "exec ./config.sh"):
 			secret, err := io.ReadAll(req.Stdin)
 			if err != nil || string(secret) != "cli-test-token\n" || !slices.Contains(req.Args, "--replace") ||
@@ -394,12 +408,9 @@ func TestApply(t *testing.T) {
 
 func TestApplyReportsTargetErrorsOnce(t *testing.T) {
 	filename := writeConfig(t, "apply.yaml", cliFixture)
-	alpha := fakeHost("alpha", configuredCLIFrames(t, filename, "_work", "active"), func(req transport.ExecRequest) (transport.ExecResult, error) {
-		if !strings.Contains(req.Script, "id -gn") {
-			t.Fatalf("unexpected apply request: %+v", req)
-		}
-		return transport.ExecResult{Stdout: "missing\n"}, nil
-	})
+	frames := configuredCLIFrames(t, filename, "_work", "active")
+	frames["users"] = "bot=missing"
+	alpha := fakeHost("alpha", frames, nil)
 	zeta := fakeHost("zeta", nil, nil)
 	zeta.PreflightFunc = func(context.Context, bool) (transport.HostCapabilities, error) {
 		return transport.HostCapabilities{}, errors.New("host unreachable")
@@ -415,15 +426,11 @@ func TestRemove(t *testing.T) {
 	filename := writeConfig(t, "remove.yaml", cliFixture)
 	frames := configuredCLIFrames(t, filename, "_work", "active")
 	frames["i.0.unit"] += "\nbusy=yes"
-	alpha := fakeHost("alpha", frames, func(req transport.ExecRequest) (transport.ExecResult, error) {
-		if !req.AsRoot || !slices.Equal(req.Args, []string{"/srv/actions/single", "bot"}) || strings.Contains(req.Script, "rm -rf") {
-			t.Fatal("dry-run should only verify the purge target")
-		}
-		return transport.ExecResult{}, nil
-	})
+	frames["i.0.purge"] = "ok=yes"
+	alpha := fakeHost("alpha", frames, nil)
 	out, stderr, code := executeManaged(t, filename, fakeManager(alpha), nil, "remove", "single", "--purge-dir", "--local-only", "--dry-run")
 	requireCLIResult(t, out, stderr, code, 0, "alpha/single: check idle, stop and disable unit", "clear local registration", "purge /srv/actions/single")
-	if len(alpha.Calls()) != 4 || strings.Contains(out, "token") {
+	if len(alpha.Calls()) != 2 || strings.Contains(out, "token") {
 		t.Fatalf("unexpected local-only plan: %s", out)
 	}
 
@@ -443,7 +450,8 @@ func TestRemove(t *testing.T) {
 		"remove", "single", "--token-stdin", "--force", "--wait-idle", "--wait-timeout=1s")
 	requireCLIResult(t, out, stderr, code, 0, "alpha/single: stop and disable unit", "alpha/single: unregister runner")
 	if !removed || !slices.ContainsFunc(alpha.Calls(), func(call transport.FakeCall) bool {
-		return slices.Equal(call.Request.Command, []string{"systemctl", "stop", "--", "runpiper-single.service"})
+		return strings.Contains(call.Request.Script, "unit_removed=yes") && len(call.Request.Args) == 6 &&
+			call.Request.Args[0] == "runpiper-single.service" && slices.Equal(call.Request.Args[3:], []string{"true", "true", "true"})
 	}) || strings.Contains(out+stderr, "cli-test-token") {
 		t.Fatal("forced remove did not stop the busy unit and unregister its runner")
 	}
@@ -499,7 +507,7 @@ func TestService(t *testing.T) {
 	out, stderr, code = executeManaged(t, filename, fakeManager(unmanaged, zeta), nil,
 		"service", "stop", "--host", "alpha,zeta", "--force")
 	requireCLIResult(t, out, stderr, code, 1, "alpha/single: runpiper-single.service is not a managed unit", "zeta: host unreachable")
-	if len(unmanaged.Calls()) != 3 {
+	if len(unmanaged.Calls()) != 2 {
 		t.Fatal("service attempted to stop an unmanaged unit")
 	}
 }
@@ -543,24 +551,24 @@ func TestClean(t *testing.T) {
 	filename := writeConfig(t, "clean.yaml", cliFixture)
 	frames := configuredCLIFrames(t, filename, "_work", "active")
 	alpha := fakeHost("alpha", frames, func(req transport.ExecRequest) (transport.ExecResult, error) {
-		if !req.AsRoot || !strings.Contains(req.Script, "dry_run=$5") || req.Args[0] != "/srv/actions/.cache" || req.Args[4] != "true" {
+		if !req.AsRoot || !strings.Contains(req.Script, "dry_run=$5") || req.Args[3] != "/srv/actions/.cache" || req.Args[2] != "true" {
 			t.Fatal("clean dry-run should only inspect the cache after probing")
 		}
-		return transport.ExecResult{Stdout: "remove /srv/actions/.cache/actions-runner-linux-x64-2.330.0.tar.gz\n"}, nil
+		return cliProbeReply(req.Args[0], map[string]string{"c.0.out": "remove /srv/actions/.cache/actions-runner-linux-x64-2.330.0.tar.gz\n", "c.0.rc": "0"}), nil
 	})
 	out, stderr, code := executeManaged(t, filename, fakeManager(alpha), nil,
 		"clean", "--only", "single", "--all", "--dry-run", "--wait-idle", "--wait-timeout=3s")
 	requireCLIResult(t, out, stderr, code, 0, "alpha/single: check idle and stop unit", "clean work directory", "restore active unit",
 		"alpha/single: clean diagnostic logs", "alpha: remove /srv/actions/.cache/")
-	if len(alpha.Calls()) != 4 {
+	if len(alpha.Calls()) != 3 {
 		t.Fatal("clean --all dry-run attempted a write")
 	}
 
 	empty := fakeHost("empty", nil, func(req transport.ExecRequest) (transport.ExecResult, error) {
-		if !req.AsRoot || !strings.Contains(req.Script, "dry_run=$5") || req.Args[0] != "/srv/actions/.cache" || req.Args[4] != "false" {
+		if !req.AsRoot || !strings.Contains(req.Script, "dry_run=$5") || req.Args[3] != "/srv/actions/.cache" || req.Args[2] != "false" {
 			t.Fatal("clean --cache did not target the empty host's cache")
 		}
-		return transport.ExecResult{Stdout: "remove expired package\n"}, nil
+		return cliProbeReply(req.Args[0], map[string]string{"c.0.out": "remove expired package\n", "c.0.rc": "0"}), nil
 	})
 	out, stderr, code = executeManaged(t, filename, fakeManager(empty), nil, "clean", "--host", "empty", "--cache")
 	requireCLIResult(t, out, stderr, code, 0, "empty: remove expired package")
@@ -581,7 +589,7 @@ func TestClean(t *testing.T) {
 		out, stderr, code := executeManaged(t, filename, fakeManager(alpha), nil,
 			append([]string{"clean", "--host", "alpha", "--diag"}, tc.args...)...)
 		requireCLIResult(t, out, stderr, code, 0, "alpha/single: clean diagnostic logs")
-		if len(alpha.Calls()) != 4 {
+		if len(alpha.Calls()) != 3 {
 			t.Fatal("clean --diag did not run exactly one cleanup command")
 		}
 	}
@@ -643,15 +651,8 @@ func TestApplyOrphanReminders(t *testing.T) {
 		"u.runpiper-retired.service.content": "# Managed by runpiper\n# instance_id=retired\n# runner_dir=/srv/actions/retired\n# user=bot\n[Unit]\n",
 	}
 
-	resolveBot := func(req transport.ExecRequest) (transport.ExecResult, error) {
-		if strings.Contains(req.Script, "id -gn") {
-			return transport.ExecResult{Stdout: "group=bot\n"}, nil
-		}
-		return transport.ExecResult{}, errors.New("unexpected write in dry-run")
-	}
-
 	t.Run("full apply dry-run reports orphans and commands", func(t *testing.T) {
-		alpha := fakeHost("alpha", frames, resolveBot)
+		alpha := fakeHost("alpha", frames, nil)
 		empty := fakeHost("empty", emptyFrames, nil)
 		out, stderr, code := executeManaged(t, filename, fakeManager(alpha, empty), nil, "apply", "--host", "alpha,empty", "--dry-run")
 		requireCLIResult(t, out, stderr, code, 0,
@@ -666,6 +667,9 @@ func TestApplyOrphanReminders(t *testing.T) {
 			"runpiper -c "+shellArg(filename)+" remove --orphans --host alpha --host empty --wait-idle",
 			"--purge-dir", "--local-only",
 		)
+		if got := len(alpha.Calls()); got != 2 {
+			t.Errorf("dry-run made %d transport calls, want preflight and close", got)
+		}
 		if !strings.HasPrefix(stderr, "\nwarning:") {
 			t.Fatalf("expected leading blank line before warning when summaries were printed, got:\n%q", stderr)
 		}
@@ -675,9 +679,12 @@ func TestApplyOrphanReminders(t *testing.T) {
 	})
 
 	t.Run("only flag suppresses orphan reminders", func(t *testing.T) {
-		alpha := fakeHost("alpha", frames, resolveBot)
+		alpha := fakeHost("alpha", frames, nil)
 		out, stderr, code := executeManaged(t, filename, fakeManager(alpha), nil, "apply", "--host", "alpha", "--only", "single", "--dry-run")
 		requireCLIResult(t, out, stderr, code, 0, "alpha/single: no changes")
+		if got := len(alpha.Calls()); got != 2 {
+			t.Errorf("dry-run made %d transport calls, want preflight and close", got)
+		}
 		if stderr != "" {
 			t.Fatalf("expected empty stderr with --only, got:\n%s", stderr)
 		}
@@ -810,13 +817,16 @@ func TestApplyOrphanReminders(t *testing.T) {
 			"u.runpiper-broken.service.unit":    "ActiveState=inactive\nUnitFileState=disabled",
 			"u.runpiper-broken.service.content": "[Unit]\nDescription=manual\n",
 		}
-		alpha := fakeHost("alpha", alphaFrames, resolveBot)
+		alpha := fakeHost("alpha", alphaFrames, nil)
 		empty := fakeHost("empty", badEmpty, nil)
 		_, stderr, code := executeManaged(t, filename, fakeManager(alpha, empty), nil, "apply", "--host", "alpha,empty", "--dry-run")
 		requireCLIResult(t, "", stderr, code, 0,
 			"Or remove all removable orphans on alpha at once:",
 			"runpiper -c "+shellArg(filename)+" remove --orphans --host alpha --wait-idle",
 		)
+		if got := len(alpha.Calls()); got != 2 {
+			t.Errorf("dry-run made %d transport calls, want preflight and close", got)
+		}
 		if strings.Contains(stderr, "--orphans --host alpha --host empty") {
 			t.Fatalf("bulk hint should exclude host with only malformed orphan:\n%s", stderr)
 		}
@@ -965,12 +975,7 @@ func TestApplyDiffAndUpgradeCLI(t *testing.T) {
 	frames := configuredCLIFrames(t, filename, "_work", "active")
 	frames["i.0.dotenv"] = "SUPER_SECRET=123\n"
 	frames["i.0.dotpath"] = "/usr/bin\n"
-	alpha := fakeHost("alpha", frames, func(req transport.ExecRequest) (transport.ExecResult, error) {
-		if strings.Contains(req.Script, "id -gn") {
-			return transport.ExecResult{Stdout: "group=bot\n"}, nil
-		}
-		return transport.ExecResult{}, errors.New("unexpected write in dry-run")
-	})
+	alpha := fakeHost("alpha", frames, nil)
 	out, stderr, code := executeManaged(t, filename, fakeManager(alpha), nil, "apply", "--host", "alpha", "--upgrade", "--diff", "--dry-run")
 	requireCLIResult(t, out, stderr, code, 0,
 		"alpha/single: upgrade runner release 2.338.2 -> 2.339.1 (x64)",
@@ -979,6 +984,9 @@ func TestApplyDiffAndUpgradeCLI(t *testing.T) {
 		"-/usr/bin",
 		"+/usr/bin:/bin",
 	)
+	if got := len(alpha.Calls()); got != 2 {
+		t.Errorf("dry-run made %d transport calls, want preflight and close", got)
+	}
 	if strings.Contains(out+stderr, "SUPER_SECRET") {
 		t.Fatalf("diff leaked .env secret:\n%s\n%s", out, stderr)
 	}

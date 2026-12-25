@@ -3,6 +3,8 @@ package transport
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -38,6 +40,15 @@ type ExecResult struct {
 	ExitCode int
 }
 
+type PreflightExecRequest struct {
+	Script           string
+	Args             []string
+	Stdin            io.Reader
+	Redact           []string
+	RequirePrivilege bool
+	PreferRoot       bool
+}
+
 // ExecError reports a nonzero exit from a command, with secrets removed.
 type ExecError struct {
 	Command  string
@@ -69,6 +80,7 @@ type HostCapabilities struct {
 type Transport interface {
 	HostName() string
 	Preflight(ctx context.Context, requirePrivilege bool) (HostCapabilities, error)
+	PreflightExec(ctx context.Context, req PreflightExecRequest) (HostCapabilities, ExecResult, error)
 	Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 	ExecStream(ctx context.Context, req ExecRequest, stdout, stderr io.Writer) error
 	UploadFile(ctx context.Context, localPath, remotePath string, mode fs.FileMode, asRoot bool) error
@@ -104,6 +116,25 @@ func Redact(text string, secrets []string) string {
 		return text
 	}
 	return secretReplacer(secrets).Replace(text)
+}
+
+type redactedError struct {
+	message string
+	cause   error
+}
+
+func (e redactedError) Error() string { return e.message }
+func (e redactedError) Unwrap() error { return e.cause }
+
+func redactError(err error, secrets []string) error {
+	if err == nil || len(secrets) == 0 {
+		return err
+	}
+	original := err.Error()
+	if message := Redact(original, secrets); message != original {
+		return redactedError{message: message, cause: err}
+	}
+	return err
 }
 
 func secretReplacer(secrets []string) *strings.Replacer {
@@ -250,6 +281,43 @@ else
 	printf 'no\n'
 fi`
 
+const preflightExecScript = `set -e
+nonce=$1 allow_sudo=$2 require_priv=$3 prefer_root=$4 payload=$5
+shift 5
+printf '%s\n' "---RP-$nonce-CAPS-BEGIN---"
+os=$(uname -s)
+printf '%s\n' "$os"
+if [ "$os" != Linux ]; then
+	printf '%s\n' "---RP-$nonce-CAPS-END---"
+	exit 0
+fi
+arch=$(uname -m)
+printf '%s\n' "$arch"
+uid=$(id -u)
+printf '%s\n' "$uid"
+id -un
+if command -v runuser >/dev/null 2>&1; then printf 'yes\n'; else printf 'no\n'; fi
+can_sudo=no
+if [ "$uid" = 0 ] || { [ "$allow_sudo" = true ] && sudo -n true >/dev/null 2>&1; }; then
+	can_sudo=yes
+fi
+printf '%s\n' "$can_sudo"
+printf '%s\n' "---RP-$nonce-CAPS-END---"
+case "$arch" in
+	x86_64|amd64|aarch64|arm64|armv7l|armhf) ;;
+	*) exit 0 ;;
+esac
+if [ "$require_priv" = true ] && [ "$can_sudo" = no ]; then
+	printf '%s\n' "---RP-$nonce-PRIV-DENIED---"
+	exit 0
+fi
+printf '%s\n' "---RP-$nonce-BODY-BEGIN---"
+if [ "$uid" != 0 ] && [ "$can_sudo" = yes ] && { [ "$require_priv" = true ] || [ "$prefer_root" = true ]; }; then
+	exec sudo -n -- sh -c "$payload" -- "$@"
+fi
+exec sh -c "$payload" -- "$@"
+`
+
 type shellTransport struct {
 	name              string
 	sudo              bool
@@ -296,6 +364,87 @@ func (t *shellTransport) Preflight(ctx context.Context, requirePrivilege bool) (
 	return *t.caps, nil
 }
 
+func (t *shellTransport) PreflightExec(ctx context.Context, req PreflightExecRequest) (HostCapabilities, ExecResult, error) {
+	failed := ExecResult{ExitCode: -1}
+	wrap := func(err error) error {
+		return redactError(fmt.Errorf("host %q preflight: %w", t.name, err), req.Redact)
+	}
+	if req.Script == "" {
+		return HostCapabilities{}, failed, errors.New(Redact("set Script", req.Redact))
+	}
+	if err := ctx.Err(); err != nil {
+		return HostCapabilities{}, failed, redactError(err, req.Redact)
+	}
+	if t.requireLocalLinux && runtime.GOOS != "linux" {
+		return HostCapabilities{}, failed, wrap(fmt.Errorf("local mode requires Linux (expected Linux, got %q)", runtime.GOOS))
+	}
+	payload := ExecRequest{Script: req.Script, Args: req.Args, Stdin: req.Stdin, Redact: req.Redact}
+	t.mu.Lock()
+	if t.caps != nil {
+		caps := *t.caps
+		t.mu.Unlock()
+		if req.RequirePrivilege && !caps.CanSudo {
+			return caps, failed, redactError(t.privilegeError(), req.Redact)
+		}
+		payload.AsRoot = (req.RequirePrivilege || req.PreferRoot) && caps.CanSudo
+		res, err := t.Exec(ctx, payload)
+		return caps, res, err
+	}
+	defer t.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return HostCapabilities{}, failed, redactError(err, req.Redact)
+	}
+
+	var random [16]byte
+	_, _ = rand.Read(random[:])
+	nonce := hex.EncodeToString(random[:])
+	argv := []string{"sh", "-c", preflightExecScript, "--", nonce, strconv.FormatBool(t.sudo),
+		strconv.FormatBool(req.RequirePrivilege), strconv.FormatBool(req.PreferRoot), req.Script}
+	argv = append(argv, req.Args...)
+	var stdout, stderr bytes.Buffer
+	code, runErr := t.run(ctx, argv, req.Stdin, &stdout, &stderr)
+
+	frame := "---RP-" + nonce
+	begin := frame + "-CAPS-BEGIN---\n"
+	raw := stdout.String()
+	data, hasBegin := strings.CutPrefix(raw, begin)
+	if !hasBegin {
+		_, data, hasBegin = strings.Cut(raw, "\n"+begin)
+	}
+	capsData, afterCaps, hasEnd := strings.Cut(data, "\n"+frame+"-CAPS-END---\n")
+	if !hasBegin || !hasEnd {
+		if runErr == nil && code != 0 {
+			runErr = fmt.Errorf("capability probe exited with status %d", code)
+		}
+		if runErr != nil {
+			return HostCapabilities{}, ExecResult{ExitCode: code}, wrap(t.commandError(argv, code, runErr, req.Redact, "", stderr.String()))
+		}
+		return HostCapabilities{}, failed, wrap(errors.New("invalid capability probe output"))
+	}
+	caps, err := parseCapabilities(capsData)
+	if err != nil {
+		return HostCapabilities{}, failed, wrap(err)
+	}
+	t.caps = &caps
+	if strings.HasPrefix(afterCaps, frame+"-PRIV-DENIED---\n") {
+		return caps, failed, redactError(t.privilegeError(), req.Redact)
+	}
+	payload.AsRoot = (req.RequirePrivilege || req.PreferRoot) && caps.CanSudo
+	payloadArgv := buildCommand(payload, caps)
+	body, hasBody := strings.CutPrefix(afterCaps, frame+"-BODY-BEGIN---\n")
+	if !hasBody {
+		if runErr != nil || code != 0 {
+			return caps, ExecResult{ExitCode: code}, t.commandError(payloadArgv, code, runErr, req.Redact, "", stderr.String())
+		}
+		return caps, failed, wrap(errors.New("incomplete payload frame"))
+	}
+	if req.RequirePrivilege && !caps.CanSudo {
+		return caps, failed, redactError(t.privilegeError(), req.Redact)
+	}
+	res := ExecResult{Stdout: body, Stderr: stderr.String(), ExitCode: code}
+	return caps, res, t.commandError(payloadArgv, code, runErr, req.Redact, res.Stdout, res.Stderr)
+}
+
 func parseCapabilities(output string) (HostCapabilities, error) {
 	lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
 	if lines[0] != "Linux" {
@@ -329,13 +478,10 @@ func (t *shellTransport) prepare(ctx context.Context, req ExecRequest) ([]string
 	}
 	caps, err := t.Preflight(ctx, false)
 	if err != nil {
-		if message := Redact(err.Error(), req.Redact); message != err.Error() {
-			return nil, errors.New(message)
-		}
-		return nil, err
+		return nil, redactError(err, req.Redact)
 	}
 	if (req.AsRoot || (req.AsUser != "" && req.AsUser != caps.RemoteUser)) && caps.RemoteUID != 0 && !caps.CanSudo {
-		return nil, t.privilegeError()
+		return nil, redactError(t.privilegeError(), req.Redact)
 	}
 	return buildCommand(req, caps), nil
 }
@@ -347,7 +493,7 @@ func (t *shellTransport) commandError(argv []string, code int, err error, secret
 			message += "\nstderr: " + detail
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return fmt.Errorf("%s: %w", Redact(message, secrets), err)
+			return redactError(fmt.Errorf("%s: %w", message, err), secrets)
 		}
 		return errors.New(Redact(message, secrets))
 	}
