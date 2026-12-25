@@ -100,7 +100,7 @@ jobs:
         run: |
           set -euo pipefail
           go version
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             GOOS="${target%/*}" GOARCH="${target#*/}" go vet ./...
           done
           go test -race -count=1 ./...
@@ -114,17 +114,22 @@ jobs:
           rm -rf dist
           mkdir -p dist
 
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             os="${target%/*}"
             arch="${target#*/}"
             pkg="runpiper_${RELEASE_VERSION}_${os}_${arch}"
             stage="dist/${pkg}"
             mkdir -p "${stage}/config"
 
+            binary=runpiper
+            if [ "${os}" = "windows" ]; then
+              binary=runpiper.exe
+            fi
+
             CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build \
               -trimpath \
               -ldflags "-s -w -X main.version=${RELEASE_TAG}" \
-              -o "${stage}/runpiper" \
+              -o "${stage}/${binary}" \
               ./cmd/runpiper
 
             cp LICENSE README.md "${stage}/"
@@ -139,11 +144,15 @@ jobs:
               "${stage}/runpiper" validate -c "${stage}/config/config.example.yaml" >/dev/null
             fi
 
-            tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+            if [ "${os}" = "windows" ]; then
+              (cd dist && zip -r -q "${pkg}.zip" "${pkg}")
+            else
+              tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+            fi
             rm -rf "${stage}"
           done
 
-          (cd dist && LC_ALL=C sha256sum runpiper_*.tar.gz > checksums.txt)
+          (cd dist && LC_ALL=C sha256sum runpiper_*.tar.gz runpiper_*.zip > checksums.txt)
           cat dist/checksums.txt
 
       - name: Generate changelog with git-cliff
@@ -179,9 +188,9 @@ jobs:
           go install github.com/WeakNonsense/runpiper/cmd/runpiper@${RELEASE_TAG}
           \`\`\`
 
-          ### Prebuilt Binaries (\`linux\`/\`darwin\`, \`amd64\`/\`arm64\`)
+          ### Prebuilt Binaries (\`linux\`/\`darwin\`/\`windows\`, \`amd64\`/\`arm64\`)
 
-          Download \`runpiper_${RELEASE_VERSION}_<os>_<arch>.tar.gz\` and \`checksums.txt\` from the assets below and verify the SHA256 digest. See [Installation & Host Setup](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/docs/installation.md) for platform commands and host prerequisites.
+          Download \`runpiper_${RELEASE_VERSION}_<os>_<arch>.tar.gz\` for Linux or macOS, or \`runpiper_${RELEASE_VERSION}_windows_<arch>.zip\` for Windows. Use \`checksums.txt\` to verify the SHA256 digest. See [Installation & Host Setup](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/docs/installation.md) for platform commands and host prerequisites.
           EOF
           } > dist/release-notes.md
 
@@ -198,6 +207,7 @@ jobs:
           ARGS=(
             release create "${RELEASE_TAG}"
             dist/runpiper_*.tar.gz
+            dist/runpiper_*.zip
             dist/checksums.txt
             --title "${RELEASE_TAG}"
             --notes-file dist/release-notes.md

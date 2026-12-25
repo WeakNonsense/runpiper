@@ -144,6 +144,7 @@ func TestApplyRuntimeFileConvergence(t *testing.T) {
 }
 
 func TestRunnerConfigTokenVariable(t *testing.T) {
+	requirePOSIXShell(t)
 	dir := t.TempDir()
 	writeTestFile(t, filepath.Join(dir, "config.sh"), `#!/bin/sh
 [ "${_rp_tok+present}" != present ] || exit 1

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -12,7 +13,10 @@ import (
 	"github.com/WeakNonsense/runpiper/internal/transport"
 )
 
-var safeShellArgPattern = regexp.MustCompile(`^[A-Za-z0-9._/@:+-]+$`)
+var (
+	safeShellArgPattern   = regexp.MustCompile(`^[A-Za-z0-9._/@:+-]+$`)
+	safeWindowsArgPattern = regexp.MustCompile(`^[A-Za-z0-9._/:+\\-]+$`)
+)
 
 func configFlagArg(cmd *cobra.Command, opts *rootOptions) string {
 	flag := cmd.Flag("config")
@@ -23,10 +27,39 @@ func configFlagArg(cmd *cobra.Command, opts *rootOptions) string {
 }
 
 func shellArg(value string) string {
-	if safeShellArgPattern.MatchString(value) {
+	return formatShellArg(value, runtime.GOOS == "windows")
+}
+
+func formatShellArg(value string, windows bool) string {
+	if !windows {
+		if safeShellArgPattern.MatchString(value) {
+			return value
+		}
+		return transport.ShellQuote(value)
+	}
+	if safeWindowsArgPattern.MatchString(value) {
 		return value
 	}
-	return transport.ShellQuote(value)
+
+	// Format common PowerShell and cmd.exe paths without handling %, $, or backtick expansion.
+	var quoted strings.Builder
+	quoted.WriteByte('"')
+	backslashes := 0
+	for i := range len(value) {
+		switch value[i] {
+		case '\\':
+			backslashes++
+		default:
+			if value[i] == '"' {
+				quoted.WriteString(strings.Repeat(`\`, backslashes+1))
+			}
+			backslashes = 0
+		}
+		quoted.WriteByte(value[i])
+	}
+	quoted.WriteString(strings.Repeat(`\`, backslashes))
+	quoted.WriteByte('"')
+	return quoted.String()
 }
 
 func removeOrphanCommand(host, instanceID, configArg string) string {

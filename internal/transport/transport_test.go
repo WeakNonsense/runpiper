@@ -18,13 +18,37 @@ import (
 	"github.com/WeakNonsense/runpiper/internal/config"
 )
 
+func requirePOSIXShell(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("test requires POSIX sh")
+	}
+}
+
 func TestShellQuote(t *testing.T) {
-	for _, value := range []string{"", "two words", "a'b", "-n", "$HOME `id` \"quoted\"", "line 1\nline 2", "🌍"} {
-		out, err := exec.Command("sh", "-c", "printf '%s' "+ShellQuote(value)).Output()
-		if err != nil || string(out) != value {
-			t.Errorf("round trip for %q: got %q, %v", value, out, err)
+	cases := map[string]string{
+		"":                      "''",
+		"two words":             "'two words'",
+		"a'b":                   `'a'"'"'b'`,
+		"-n":                    "'-n'",
+		"$HOME `id` \"quoted\"": "'$HOME `id` \"quoted\"'",
+		"line 1\nline 2":        "'line 1\nline 2'",
+		"🌍":                     "'🌍'",
+	}
+	for value, want := range cases {
+		if got := ShellQuote(value); got != want {
+			t.Errorf("ShellQuote(%q) = %q; want %q", value, got, want)
 		}
 	}
+	t.Run("shell round trip", func(t *testing.T) {
+		requirePOSIXShell(t)
+		for value := range cases {
+			out, err := exec.Command("sh", "-c", "printf '%s' "+ShellQuote(value)).Output()
+			if err != nil || string(out) != value {
+				t.Errorf("round trip for %q: got %q, %v", value, out, err)
+			}
+		}
+	})
 }
 
 func TestNormalizeArch(t *testing.T) {
@@ -121,6 +145,7 @@ func TestBuildCommandPrivilegeAndOrdering(t *testing.T) {
 }
 
 func TestUnsetOnlyRequest(t *testing.T) {
+	requirePOSIXShell(t)
 	t.Setenv("RP_INHERITED", "inherited")
 	req := ExecRequest{Command: []string{"sh", "-c", `printf '%s' "${RP_INHERITED-missing}"`}, UnsetEnv: []string{"RP_INHERITED"}}
 	argv := buildCommand(req, HostCapabilities{})
@@ -152,6 +177,7 @@ func TestScriptAndStdin(t *testing.T) {
 	if want := []string{"sh", "-c", req.Script, "--", req.Args[0]}; !slices.Equal(argv, want) {
 		t.Fatalf("argv = %q; want %q", argv, want)
 	}
+	requirePOSIXShell(t)
 	var out bytes.Buffer
 	code, err := runProcess(t.Context(), argv, req.Stdin, &out, nil)
 	if code != 0 || err != nil || out.String() != "--|arg 'with quotes'|private \\ value" {
@@ -206,6 +232,13 @@ func TestLocalTransport(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		if err == nil || !strings.Contains(err.Error(), "expected Linux") {
 			t.Fatalf("non-Linux preflight = %+v, %v", caps, err)
+		}
+		req := ExecRequest{Command: []string{"true"}}
+		if _, err := tr.Exec(t.Context(), req); err == nil || !strings.Contains(err.Error(), "expected Linux") {
+			t.Errorf("non-Linux Exec error = %v", err)
+		}
+		if err := tr.ExecStream(t.Context(), req, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "expected Linux") {
+			t.Errorf("non-Linux ExecStream error = %v", err)
 		}
 		return
 	}
@@ -297,7 +330,31 @@ func TestLocalRootSwitchesUsers(t *testing.T) {
 	}
 }
 
+func TestSSHArgs(t *testing.T) {
+	host := config.HostSpec{Name: "host", SSH: "user@alias", Port: 2222, SSHOptions: []string{"ConnectTimeout=99", "ProxyJump=bastion"}}
+	for _, tc := range []struct {
+		name    string
+		tmpDir  string
+		control []string
+	}{
+		{"Unix", "/tmp/rp-123", []string{"-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o", "ControlPath=/tmp/rp-123/%C"}},
+		{"Windows", "", []string{"-o", "ControlMaster=no", "-o", "ControlPersist=no", "-o", "ControlPath=none"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := append([]string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=15"}, tc.control...)
+			want = append(want, "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-T",
+				"-o", "ConnectTimeout=99", "-o", "ProxyJump=bastion", "-p", "2222", "--", "user@alias")
+			if got := sshArgs(host, tc.tmpDir); !slices.Equal(got, want) {
+				t.Fatalf("ssh argv = %q; want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestSSHTransportExecutionAndControlPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix ControlMaster ssh stub test")
+	}
 	bin := t.TempDir()
 	stub := `#!/bin/sh
 if [ "$1" = -O ]; then
@@ -346,36 +403,7 @@ esac
 	if !slices.Equal(ssh.args, wantArgs) {
 		t.Fatalf("ssh argv = %q; want %q", ssh.args, wantArgs)
 	}
-
-	req := ExecRequest{
-		Script: `IFS= read -r line; printf '%s' "$1"; printf '%s' "$line" >&2; exit 23`,
-		Args:   []string{"private 'value"}, Stdin: strings.NewReader("second-secret\n"),
-		Redact: []string{"private 'value", "second-secret"},
-	}
-	result, err := tr.Exec(t.Context(), req)
-	var execErr *ExecError
-	if !errors.As(err, &execErr) || result.ExitCode != 23 || execErr.ExitCode != 23 ||
-		execErr.Stdout != "[REDACTED]" || execErr.Stderr != "[REDACTED]" ||
-		!strings.Contains(execErr.Command, "[REDACTED]") || strings.Contains(execErr.Command, "private") {
-		t.Fatalf("command failure = %+v, %v", result, err)
-	}
-	req.Stdin = strings.NewReader("second-secret\n")
-	var stream bytes.Buffer
-	if err := tr.ExecStream(t.Context(), req, &stream, &stream); !errors.As(err, &execErr) ||
-		execErr.Stdout != "[REDACTED]" || execErr.Stderr != "[REDACTED]" || stream.Len() != len("private 'valuesecond-secret") {
-		t.Fatalf("stream returned %q, %v", stream.String(), err)
-	}
-
-	result, err = tr.Exec(t.Context(), ExecRequest{Command: []string{"disconnect-marker"}, Redact: []string{"connection lost"}})
-	if err == nil || errors.As(err, &execErr) || result.ExitCode != 255 ||
-		strings.Contains(err.Error(), "connection lost") || !strings.Contains(err.Error(), "[REDACTED]") {
-		t.Fatalf("transport failure = %+v, %v", result, err)
-	}
-	result, err = tr.Exec(t.Context(), ExecRequest{Script: `printf 'remote error' >&2; exit 255`})
-	if !errors.As(err, &execErr) || result.ExitCode != 255 || execErr.ExitCode != 255 ||
-		result.Stderr != "remote error" || execErr.Stderr != "remote error" {
-		t.Fatalf("remote exit 255 = %+v, %v", result, err)
-	}
+	testSSHExecution(t, tr)
 	if err := tr.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -386,6 +414,60 @@ esac
 	}
 	if _, err := os.Stat(ssh.tmpDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("control directory was not removed: %v", err)
+	}
+}
+
+const (
+	sshTestScript = `IFS= read -r line
+printf '%s' "$1"
+printf '%s' "$line" >&2
+exit 23`
+	sshTestArg           = "private 'value"
+	sshTestInput         = "second-secret"
+	sshTestRemoteExit255 = `printf 'remote error' >&2; exit 255`
+)
+
+func testSSHExecution(t *testing.T, tr Transport) {
+	t.Helper()
+	req := ExecRequest{
+		Script: sshTestScript,
+		Args:   []string{sshTestArg}, Stdin: strings.NewReader(sshTestInput + "\n"),
+		Redact: []string{sshTestArg, sshTestInput},
+	}
+	result, err := tr.Exec(t.Context(), req)
+	var execErr *ExecError
+	if !errors.As(err, &execErr) || result.ExitCode != 23 || execErr.ExitCode != 23 ||
+		execErr.Stdout != "[REDACTED]" || execErr.Stderr != "[REDACTED]" ||
+		!strings.Contains(execErr.Command, "[REDACTED]") || strings.Contains(execErr.Command, "private") {
+		t.Fatalf("command failure = %+v, %v", result, err)
+	}
+	req.Stdin = strings.NewReader(sshTestInput + "\n")
+	var stdout, stderr bytes.Buffer
+	if err := tr.ExecStream(t.Context(), req, &stdout, &stderr); !errors.As(err, &execErr) || execErr.ExitCode != 23 ||
+		execErr.Stdout != "[REDACTED]" || execErr.Stderr != "[REDACTED]" || stdout.String() != sshTestArg || stderr.String() != sshTestInput {
+		t.Fatalf("stream returned stdout %q, stderr %q, %v", stdout.String(), stderr.String(), err)
+	}
+
+	disconnect := ExecRequest{Command: []string{"disconnect-marker"}, Redact: []string{"connection lost"}}
+	result, err = tr.Exec(t.Context(), disconnect)
+	if err == nil || errors.As(err, &execErr) || result.ExitCode != 255 ||
+		strings.Contains(err.Error(), "connection lost") || !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("transport failure = %+v, %v", result, err)
+	}
+	if err := tr.ExecStream(t.Context(), disconnect, io.Discard, io.Discard); err == nil || errors.As(err, &execErr) ||
+		strings.Contains(err.Error(), "connection lost") || !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("stream transport failure = %v", err)
+	}
+	remoteExit := ExecRequest{Script: sshTestRemoteExit255}
+	result, err = tr.Exec(t.Context(), remoteExit)
+	if !errors.As(err, &execErr) || result.ExitCode != 255 || execErr.ExitCode != 255 ||
+		result.Stderr != "remote error" || execErr.Stderr != "remote error" {
+		t.Fatalf("remote exit 255 = %+v, %v", result, err)
+	}
+	stderr.Reset()
+	if err := tr.ExecStream(t.Context(), remoteExit, io.Discard, &stderr); !errors.As(err, &execErr) || execErr.ExitCode != 255 ||
+		execErr.Stderr != "remote error" || stderr.String() != "remote error" {
+		t.Fatalf("stream remote exit 255 = %q, %v", stderr.String(), err)
 	}
 }
 

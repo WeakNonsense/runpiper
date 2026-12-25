@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -150,9 +151,9 @@ func execTrace(f *transport.FakeTransport) []string {
 		case extractRunnerScript:
 			actions = append(actions, "extract")
 		case writeFileScript, writeRunnerFileScript:
-			actions = append(actions, "write "+filepath.Base(req.Args[0]))
+			actions = append(actions, "write "+path.Base(req.Args[0]))
 		case chgrpRunnerFileScript:
-			actions = append(actions, "chgrp "+req.Args[1]+" "+filepath.Join(req.Args[0], req.Args[2]))
+			actions = append(actions, "chgrp "+req.Args[1]+" "+path.Join(req.Args[0], req.Args[2]))
 		case syncRunSvcScript:
 			actions = append(actions, "sync runsvc")
 		case markPendingScript:
@@ -289,6 +290,7 @@ func TestInspectUnitScanAndConcurrentHostOrder(t *testing.T) {
 }
 
 func TestWorkerDetectionAndImmediateServiceGuard(t *testing.T) {
+	requirePOSIXShell(t)
 	for _, mode := range []string{"cgroup v2", "cgroup v1", "descendants", "idle"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
@@ -329,6 +331,7 @@ fi
 }
 
 func TestProbeLingeringWorkers(t *testing.T) {
+	requirePOSIXShell(t)
 	for _, tc := range []struct {
 		name, active, group, pid string
 		busy                     bool
@@ -412,7 +415,7 @@ func TestApplyDryRunFreshAndIdempotent(t *testing.T) {
 			case writeRunnerFileScript:
 				body, err := io.ReadAll(req.Stdin)
 				want := map[string]string{".env": "", ".path": spec.Path + "\n"}
-				if content, ok := want[filepath.Base(req.Args[0])]; !ok || string(body) != content || err != nil || req.AsRoot || req.AsUser != spec.User {
+				if content, ok := want[path.Base(req.Args[0])]; !ok || string(body) != content || err != nil || req.AsRoot || req.AsUser != spec.User {
 					t.Fatalf("runner file request: %+v, content=%q, err=%v", req, body, err)
 				}
 			case writeFileScript:
@@ -651,6 +654,7 @@ func TestApplyCreateUsers(t *testing.T) {
 }
 
 func TestApplyCreateUsersSharedByReplicas(t *testing.T) {
+	requirePOSIXShell(t)
 	cfg, err := config.Parse([]byte(`
 defaults: {base_dir: /srv/runners, user: shared, arch: auto, work_folder: _work}
 platforms:
@@ -1308,6 +1312,7 @@ func TestCleanRefusesRootCacheOnEmptyHost(t *testing.T) {
 }
 
 func TestProbeShellRoundTrip(t *testing.T) {
+	requirePOSIXShell(t)
 	root := t.TempDir()
 	spec := testSpec()
 	dir := filepath.Join(root, "runner")
@@ -1347,6 +1352,7 @@ func TestProbeShellRoundTrip(t *testing.T) {
 }
 
 func TestProbeUnreadableFiles(t *testing.T) {
+	requirePOSIXShell(t)
 	if os.Geteuid() == 0 {
 		t.Skip("requires an unprivileged test user")
 	}
@@ -1378,6 +1384,7 @@ func TestProbeUnreadableFiles(t *testing.T) {
 }
 
 func TestPrepareRunnerDirCreatesParentBeforeInstallingLeaf(t *testing.T) {
+	requirePOSIXShell(t)
 	root := t.TempDir()
 	bin := filepath.Join(root, "bin")
 	leaf := filepath.Join(root, "shared", "runners", "worker-01")
@@ -1398,6 +1405,7 @@ printf 'installed leaf\n'
 }
 
 func TestRestoreUnitContextRequiresSELinuxTools(t *testing.T) {
+	requirePOSIXShell(t)
 	for _, tc := range []struct {
 		name, mode string
 		restorecon bool
@@ -1428,6 +1436,13 @@ func TestRestoreUnitContextRequiresSELinuxTools(t *testing.T) {
 	}
 }
 
+func requirePOSIXShell(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("remote Linux shell script test requires POSIX sh")
+	}
+}
+
 func runScript(t *testing.T, script, bin string, args ...string) string {
 	t.Helper()
 	out, err := scriptOutput(t, script, bin, args...)
@@ -1439,6 +1454,7 @@ func runScript(t *testing.T, script, bin string, args ...string) string {
 
 func scriptOutput(t *testing.T, script, bin string, args ...string) (string, error) {
 	t.Helper()
+	requirePOSIXShell(t)
 	cmd := exec.CommandContext(t.Context(), "sh", append([]string{"-c", script, "--"}, args...)...)
 	if bin != "" {
 		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))

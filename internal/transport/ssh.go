@@ -9,7 +9,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,10 +28,16 @@ type SSHTransport struct {
 	closeErr  error
 }
 
+func sshSupportsControlMaster() bool { return runtime.GOOS != "windows" }
+
 func newSSH(host config.HostSpec) (*SSHTransport, error) {
-	tmpDir, err := os.MkdirTemp("/tmp", "rp-")
-	if err != nil {
-		return nil, fmt.Errorf("create SSH control directory: %w", err)
+	var tmpDir string
+	if sshSupportsControlMaster() {
+		var err error
+		tmpDir, err = os.MkdirTemp("/tmp", "rp-")
+		if err != nil {
+			return nil, fmt.Errorf("create SSH control directory: %w", err)
+		}
 	}
 	t := &SSHTransport{tmpDir: tmpDir, args: sshArgs(host, tmpDir)}
 	t.shellTransport = shellTransport{name: host.Name, sudo: host.Sudo, run: t.runSSH}
@@ -41,13 +48,17 @@ func sshArgs(host config.HostSpec, tmpDir string) []string {
 	args := []string{
 		"-o", "BatchMode=yes",
 		"-o", "ConnectTimeout=15",
-		"-o", "ControlMaster=auto",
-		"-o", "ControlPersist=60",
-		"-o", "ControlPath=" + filepath.Join(tmpDir, "%C"),
+	}
+	if tmpDir != "" {
+		args = append(args, "-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o", "ControlPath="+path.Join(tmpDir, "%C"))
+	} else {
+		args = append(args, "-o", "ControlMaster=no", "-o", "ControlPersist=no", "-o", "ControlPath=none")
+	}
+	args = append(args,
 		"-o", "ServerAliveInterval=15",
 		"-o", "ServerAliveCountMax=3",
 		"-T",
-	}
+	)
 	for _, option := range host.SSHOptions {
 		args = append(args, "-o", option)
 	}
@@ -133,6 +144,9 @@ func (w *sshStderr) forward(p []byte) error {
 }
 
 func (t *SSHTransport) Close() error {
+	if t.tmpDir == "" {
+		return nil
+	}
 	t.closeOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()

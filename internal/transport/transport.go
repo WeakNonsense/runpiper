@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -80,7 +81,7 @@ func New(host config.HostSpec) (Transport, error) {
 	}
 	if host.Local {
 		local := &LocalTransport{}
-		local.shellTransport = shellTransport{name: host.Name, sudo: host.Sudo, run: runProcess}
+		local.shellTransport = shellTransport{name: host.Name, sudo: host.Sudo, run: runProcess, requireLocalLinux: true}
 		return local, nil
 	}
 	return newSSH(host)
@@ -250,9 +251,10 @@ else
 fi`
 
 type shellTransport struct {
-	name string
-	sudo bool
-	run  func(context.Context, []string, io.Reader, io.Writer, io.Writer) (int, error)
+	name              string
+	sudo              bool
+	run               func(context.Context, []string, io.Reader, io.Writer, io.Writer) (int, error)
+	requireLocalLinux bool
 
 	mu   sync.Mutex
 	caps *HostCapabilities
@@ -266,6 +268,9 @@ func (t *shellTransport) Preflight(ctx context.Context, requirePrivilege bool) (
 
 	if err := ctx.Err(); err != nil {
 		return HostCapabilities{}, err
+	}
+	if t.requireLocalLinux && runtime.GOOS != "linux" {
+		return HostCapabilities{}, fmt.Errorf("host %q preflight: local mode requires Linux (expected Linux, got %q)", t.name, runtime.GOOS)
 	}
 	if t.caps == nil {
 		var stdout, stderr bytes.Buffer

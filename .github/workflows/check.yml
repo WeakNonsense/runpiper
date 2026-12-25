@@ -45,3 +45,40 @@ jobs:
           make build
           GOOS=darwin GOARCH=amd64 go vet ./...
           GOOS=darwin GOARCH=arm64 go vet ./...
+
+  check-windows:
+    name: Build and Test on Windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      - name: Run checks
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          go version
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Build runpiper.exe
+        env:
+          CGO_ENABLED: "0"
+        run: go build -o runpiper.exe ./cmd/runpiper
+
+      - name: Smoke test runpiper.exe
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          .\runpiper.exe version
+          .\runpiper.exe validate -c config/config.example.yaml

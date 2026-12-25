@@ -780,7 +780,7 @@ func TestApplyOrphanReminders(t *testing.T) {
 		spaced := writeConfig(t, "my config.yaml", cliFixture)
 		empty := fakeHost("empty", emptyFrames, nil)
 		_, stderr, code := executeManaged(t, spaced, fakeManager(empty), nil, "apply", "--host", "empty", "--dry-run")
-		if code != 0 || !strings.Contains(stderr, "runpiper -c "+transport.ShellQuote(spaced)+" remove retired --host empty --wait-idle") {
+		if code != 0 || !strings.Contains(stderr, "runpiper -c "+shellArg(spaced)+" remove retired --host empty --wait-idle") {
 			t.Fatalf("spaced config command mismatch (code=%d):\n%s", code, stderr)
 		}
 
@@ -821,6 +821,30 @@ func TestApplyOrphanReminders(t *testing.T) {
 			t.Fatalf("bulk hint should exclude host with only malformed orphan:\n%s", stderr)
 		}
 	})
+}
+
+func TestFormatShellArg(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		posix   string
+		windows string
+	}{
+		{`./config-prod.yaml`, `./config-prod.yaml`, `./config-prod.yaml`},
+		{`C:\work\config.yaml`, `'C:\work\config.yaml'`, `C:\work\config.yaml`},
+		{`C:\my work\config.yaml`, `'C:\my work\config.yaml'`, `"C:\my work\config.yaml"`},
+		{`C:\my work\`, `'C:\my work\'`, `"C:\my work\\"`},
+		{`@config.yaml`, `@config.yaml`, `"@config.yaml"`},
+		{``, `''`, `""`},
+		{`a'b"c`, `'a'"'"'b"c'`, `"a'b\"c"`},
+		{`a\\"b`, `'a\\"b'`, `"a\\\\\"b"`},
+	} {
+		if got := formatShellArg(tc.value, false); got != tc.posix {
+			t.Errorf("formatShellArg(%q, false) = %q; want %q", tc.value, got, tc.posix)
+		}
+		if got := formatShellArg(tc.value, true); got != tc.windows {
+			t.Errorf("formatShellArg(%q, true) = %q; want %q", tc.value, got, tc.windows)
+		}
+	}
 }
 
 func TestStatusJSON(t *testing.T) {

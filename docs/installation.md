@@ -1,10 +1,10 @@
 # Installation & Host Setup
 
-`runpiper` runs on **Linux** and **macOS** as the control CLI (`amd64` / `arm64`) and manages **Linux** runner hosts running `systemd`.
+`runpiper` runs on **Linux**, **macOS**, and **Windows** as the control CLI (`amd64` / `arm64`) and manages **Linux** runner hosts running `systemd`.
 
 ## Install the CLI
 
-### Option 1: `go install` (Linux & macOS)
+### Option 1: `go install` (Linux, macOS & Windows)
 
 Requires Go 1.26 or newer:
 
@@ -14,7 +14,7 @@ go install github.com/WeakNonsense/runpiper/cmd/runpiper@latest
 runpiper version
 ```
 
-Ensure `$(go env GOPATH)/bin` (or `GOBIN`) is on your `PATH`.
+Add the `bin` directory under `go env GOPATH` to your `PATH` (`GOPATH/bin` on Linux and macOS, `GOPATH\bin` on Windows). If you set `GOBIN`, add that directory instead.
 
 ### Option 2: Prebuilt Release Archive (Linux)
 
@@ -52,7 +52,33 @@ sudo install -m 0755 "${PKG}/runpiper" /usr/local/bin/runpiper
 runpiper version
 ```
 
-### Option 4: Build from Source
+### Option 4: Prebuilt Release Archive (Windows / PowerShell)
+
+Set `$version` to the release version and `$arch` to `amd64` or `arm64`.
+
+```powershell
+$version = '0.0.1'
+$arch = 'amd64'
+$pkg = "runpiper_${version}_windows_${arch}"
+$archive = "$pkg.zip"
+$release = "https://github.com/WeakNonsense/runpiper/releases/download/v$version"
+
+Invoke-WebRequest -UseBasicParsing "$release/$archive" -OutFile $archive
+Invoke-WebRequest -UseBasicParsing "$release/checksums.txt" -OutFile checksums.txt
+
+$entry = Get-Content checksums.txt | Where-Object { $_.EndsWith("  $archive") }
+if (-not $entry) { throw "No checksum listed for $archive" }
+$expected = ($entry -split '  ', 2)[0].ToLowerInvariant()
+$actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actual -ne $expected) { throw "SHA256 mismatch for $archive" }
+
+Expand-Archive -LiteralPath $archive -DestinationPath .
+& ".\$pkg\runpiper.exe" version
+```
+
+Add the extracted directory containing `runpiper.exe` to your user `PATH` to run `runpiper` from any directory.
+
+### Option 5: Build from Source
 
 Requires Go 1.26+ and `golangci-lint` v2 (for `make check`):
 
@@ -71,8 +97,9 @@ Each managed Linux host requires:
 - **Standard utilities**: `sh`, `curl`, `tar`, `sha256sum`, `systemctl`, `journalctl`, and `runuser` (or `su`).
 - **SSH access** (when `hosts.<name>.ssh` is used):
   - Key-based, non-interactive SSH (`BatchMode=yes`).
-  - `runpiper` invokes the local `ssh` binary and inherits `~/.ssh/config` (`Host`, `User`, `Port`, `IdentityFile`, `ProxyJump`).
-  - Control sockets are multiplexed under `/tmp/rp-*/%C`.
+  - On Linux and macOS, `runpiper` invokes `ssh`, reads `~/.ssh/config`, and uses ControlMaster sockets under `/tmp/rp-*/%C`. SSH settings such as `Host`, `User`, `Port`, `IdentityFile`, and `ProxyJump` come from the local OpenSSH configuration.
+  - On Windows, install or enable the built-in OpenSSH Client (`ssh.exe`). It reads `%USERPROFILE%\.ssh\config`. `runpiper` opens direct connections with `ControlMaster=no`, `ControlPersist=no`, and `ControlPath=none`.
+  - Interactive token prompts work in Windows Terminal, PowerShell, and CMD. In Git Bash with mintty, use `--token-stdin` or `RUNNER_TOKEN`.
 - **Privileges for mutating commands** (`apply`, `remove`, `service`, `clean`):
   - Either SSH directly as `root`, **or** log in as a regular user with passwordless sudo (`sudo -n`):
     ```sudoers
@@ -83,4 +110,4 @@ Each managed Linux host requires:
   - Must be a non-root account (`user: root` is rejected).
   - Pre-create accounts (and add them to groups such as `docker` if needed), or pass `runpiper apply --create-users` to create missing users via `useradd -m -s /bin/bash`.
 - **Local mode (`local: true`)**:
-  - Run `runpiper` directly on the target Linux host (as `root` or a user with passwordless `sudo`). `local: true` is rejected on non-Linux hosts.
+  - Run `runpiper` directly on the target Linux host (as `root` or a user with passwordless `sudo`). macOS and Windows reject `local: true`.
